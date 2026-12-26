@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.libtorrent4j.AlertListener
 import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.FileStorage
 import org.libtorrent4j.Priority
@@ -26,6 +27,10 @@ import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.alerts.Alert
+import org.libtorrent4j.alerts.AlertType
+import org.libtorrent4j.alerts.FileErrorAlert
+import org.libtorrent4j.alerts.HashFailedAlert
 import org.libtorrent4j.swig.deadline_flags_t
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.swig.torrent_flags_t
@@ -79,6 +84,9 @@ class BuiltInTorrentEngine(
 
     private val sessionLock = Any()
     @Volatile private var activeWindow: DownloadWindow? = null
+    @Volatile private var fatalTorrentError: String? = null
+    @Volatile private var openingHashFailureCount: Int = 0
+    private var alertListenerRegistered: Boolean = false
 
     @Volatile
     private var activeEngineModeBadge: String = "Встроенный (libtorrent)"
@@ -89,6 +97,29 @@ class BuiltInTorrentEngine(
     private var monitorJob: Job? = null
 
     private fun ensureSessionStarted() {
+        if (!alertListenerRegistered) {
+            alertListenerRegistered = true
+            sessionManager.addListener(object : AlertListener {
+                override fun types(): IntArray = intArrayOf(
+                    AlertType.FILE_ERROR.swig(),
+                    AlertType.HASH_FAILED.swig()
+                )
+
+                override fun alert(alert: Alert<*>) {
+                    when (alert) {
+                        is FileErrorAlert -> {
+                            fatalTorrentError = "Ошибка записи кэша на диск: ${alert.error()?.message ?: "проверьте свободную память устройства"}."
+                        }
+                        is HashFailedAlert -> {
+                            val w = activeWindow
+                            if (w != null && alert.pieceIndex() in w.first..w.openingEnd) {
+                                openingHashFailureCount++
+                            }
+                        }
+                    }
+                }
+            })
+        }
         if (!sessionManager.isRunning) {
             sessionManager.start()
             applyBaseStreamingSettings()
@@ -288,11 +319,21 @@ class BuiltInTorrentEngine(
         val firstPiece = (fileOffset / pieceLen).toInt()
         val lastPiece = ((fileOffset + (fileSize - 1L).coerceAtLeast(0L)) / pieceLen).toInt()
 
+        val resume = settingsRepository.history.value.any {
+            it.release.topicId == currentTopicId && it.lastFileIndex == videoFile.index && it.resumePosition() > 0L
+        }
+        val opening = OpeningPlan.create(fileSize, fileOffset, pieceLen, settingsRepository.settings.value.prebufferMb, resume)
+        val openingEnd = (firstPiece + opening.pieces - 1).coerceAtMost(lastPiece)
+
+        fatalTorrentError = null
+        openingHashFailureCount = 0
+
         val window = DownloadWindow(
-            ti, videoFile.index, firstPiece, lastPiece, pieceLen, sessionFolder, priorities
+            ti, videoFile.index, firstPiece, lastPiece, openingEnd, pieceLen, sessionFolder, priorities
         )
         activeWindow = window
-        window.prioritize(validHandle, firstPiece)
+        // Phase 1 (Prebuffering): dedicate 100% of peer bandwidth strictly to opening pieces + tail container index
+        window.prioritizeOpeningOnly(validHandle)
 
         val sessionId = UUID.randomUUID().toString().take(8)
 
@@ -331,10 +372,6 @@ class BuiltInTorrentEngine(
         }
 
         val streamUrl = localHttpServer.registerStream(bridge)
-        val resume = settingsRepository.history.value.any {
-            it.release.topicId == currentTopicId && it.lastFileIndex == videoFile.index && it.resumePosition() > 0L
-        }
-        val opening = OpeningPlan.create(fileSize, fileOffset, pieceLen, settingsRepository.settings.value.prebufferMb, resume)
 
         startMonitoringProgress(
             window = window,
@@ -366,7 +403,7 @@ class BuiltInTorrentEngine(
     // A generation owns one libtorrent handle and one directory. Never punch holes
     // in verified pieces: libtorrent would still report those bytes as available.
     private inner class DownloadWindow(
-        val info: TorrentInfo, fileIndex: Int, val first: Int, val last: Int,
+        val info: TorrentInfo, fileIndex: Int, val first: Int, val last: Int, val openingEnd: Int,
         val length: Long, dir: File, val priorities: Array<Priority>
     ) {
         private val path = info.files().filePath(fileIndex)
@@ -375,6 +412,27 @@ class BuiltInTorrentEngine(
         @Volatile var pending: Int? = null
         private var budget = PieceBudget(cache.remaining() - 8 * MIB, length)
         private var previous = -1000
+        private var streamingWindowExpanded = false
+
+        /**
+         * Phase 1 (Prebuffering): restrict active requests strictly to the opening pieces + final container
+         * index piece so peers don't waste 200+ MB on later pieces while the opening pieces are still incomplete.
+         */
+        @Synchronized fun prioritizeOpeningOnly(handle: TorrentHandle) {
+            if (rotating || !handle.isValid) return
+            val initial = Priority.array(Priority.IGNORE, info.numPieces())
+            for (p in first..openingEnd) {
+                if (budget.reserve(p)) initial[p] = Priority.TOP_PRIORITY
+            }
+            if (last > openingEnd && budget.reserve(last)) {
+                initial[last] = Priority.DEFAULT
+            }
+            handle.prioritizePieces(initial)
+            val flags = deadline_flags_t()
+            for (p in first..openingEnd) {
+                handle.setPieceDeadline(p, 60 + (p - first) * 40, flags)
+            }
+        }
 
         @Synchronized fun prioritize(handle: TorrentHandle, requested: Int) {
             if (rotating || !handle.isValid) return
@@ -384,15 +442,16 @@ class BuiltInTorrentEngine(
                 return
             }
             pending = null
-            if (abs(anchor - previous) <= 2 && handle.havePiece(anchor)) return
-            if (anchor == previous) return
-            if (previous < 0) {
+            if (streamingWindowExpanded && abs(anchor - previous) <= 2 && handle.havePiece(anchor)) return
+            if (streamingWindowExpanded && anchor == previous) return
+            if (previous < 0 && !streamingWindowExpanded) {
                 val initial = Priority.array(Priority.IGNORE, info.numPieces())
                 initial[anchor] = Priority.TOP_PRIORITY
                 handle.prioritizePieces(initial)
             } else if (abs(anchor - previous) > 8) {
                 handle.clearPieceDeadlines()
             }
+            streamingWindowExpanded = true
             previous = anchor
             val flags = deadline_flags_t()
             for (p in maxOf(first, last - 1)..last) {
@@ -443,6 +502,7 @@ class BuiltInTorrentEngine(
                 file = File(next, path)
                 budget = PieceBudget(cache.remaining() - 8 * MIB, length)
                 previous = -1000
+                streamingWindowExpanded = false
                 sessionManager.download(info, next, null, priorities, null, torrent_flags_t())
             }
             for (attempt in 1..50) {
@@ -476,9 +536,28 @@ class BuiltInTorrentEngine(
             var isReady = false
             var lastAnnounce = android.os.SystemClock.elapsedRealtime()
             var noPeersSince: Long? = null
+            var lastHashFailureCount = 0
+            var peakBufferedBytes = 0L
+            val checkEnd = (firstPiece + opening.pieces - 1).coerceAtMost(lastPiece)
+            val requiredOpeningPieces = (checkEnd - firstPiece + 1).coerceAtLeast(1)
+
             while (isActive && activeWindow === window) {
                 val h = sessionManager.find(hash)
                 if (h == null || !h.isValid) break
+
+                val diskErr = fatalTorrentError
+                if (diskErr != null) {
+                    h.pause()
+                    _state.value = TorrentSessionState.Error(diskErr)
+                    break
+                }
+                if (!isReady && openingHashFailureCount >= 4) {
+                    h.pause()
+                    _state.value = TorrentSessionState.Error(
+                        "Ошибка проверки хеша начальных кусков торрента (4 попытки). Возможно, повреждён кэш диска или раздача — попробуйте другой релиз или очистите кэш."
+                    )
+                    break
+                }
 
                 val pending = window.pending
                 if (pending != null && isReady) {
@@ -501,7 +580,6 @@ class BuiltInTorrentEngine(
                 }
                 val status = h.status()
                 var readyOpeningPieces = 0
-                val checkEnd = (firstPiece + opening.pieces - 1).coerceAtMost(lastPiece)
                 if (!isReady) {
                     for (p in firstPiece..checkEnd) if (h.havePiece(p)) readyOpeningPieces++
                 }
@@ -521,8 +599,13 @@ class BuiltInTorrentEngine(
                 }
 
                 val targetBytes = opening.bytes
-                if (readyOpeningPieces == opening.pieces) isReady = true
-                // Only count blocks from the opening range. Tail/index downloads do not count.
+                if (!isReady && readyOpeningPieces >= requiredOpeningPieces) {
+                    isReady = true
+                    // Phase 2: Opening pieces verified! Expand streaming lookahead window now.
+                    window.prioritize(h, firstPiece)
+                }
+                // Only count blocks from the opening range. Keep progress monotonic during SHA-1 piece verification
+                // unless an actual HashFailedAlert resets the piece.
                 val smoothBufferedBytes = if (isReady) targetBytes else {
                     val partial = h.getDownloadQueue().sumOf { part ->
                         val index = part.pieceIndex()
@@ -530,7 +613,15 @@ class BuiltInTorrentEngine(
                             pieceLen * part.finished() / part.blocksInPiece().coerceAtLeast(1)
                         } else 0L
                     }
-                    (readyOpeningPieces * pieceLen + partial).coerceAtMost(targetBytes * 99 / 100)
+                    val currentBytes = (readyOpeningPieces * pieceLen + partial).coerceAtMost(targetBytes * 99 / 100)
+                    if (openingHashFailureCount > lastHashFailureCount) {
+                        lastHashFailureCount = openingHashFailureCount
+                        peakBufferedBytes = readyOpeningPieces * pieceLen
+                    }
+                    if (currentBytes > peakBufferedBytes) {
+                        peakBufferedBytes = currentBytes
+                    }
+                    peakBufferedBytes
                 }
 
                 val liveStats = LiveStreamStats(

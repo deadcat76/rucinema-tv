@@ -28,10 +28,10 @@ object RuTrackerHtmlParser {
         CinemaCollection(
             id = "hot_new_movies",
             title = "Горячие новинки кино HD",
-            subtitle = "Свежие фильмы 1080p (.mkv) с максимальным числом сидов",
+            subtitle = "Свежие фильмы 2024–2026 в 1080p и 4K (.mkv) по числу сидов",
             badge = "НОВИНКИ HD",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("313", "312")
+            forumIds = listOf("313", "1457", "312", "1940")
         ),
         CinemaCollection(
             id = "uhd_4k_cinema",
@@ -43,11 +43,11 @@ object RuTrackerHtmlParser {
         ),
         CinemaCollection(
             id = "foreign_hd_movies",
-            title = "Зарубежное кино HD",
-            subtitle = "Мировые хиты и арт-хаус в 1080p / Blu-Ray (.mkv)",
+            title = "Популярное зарубежное кино HD",
+            subtitle = "Топ-раздачи мирового кино в 1080p / Blu-Ray (.mkv)",
             badge = "КИНО HD",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("2339", "313", "2198")
+            forumIds = listOf("313", "2339")
         ),
         CinemaCollection(
             id = "russian_movies",
