@@ -1,6 +1,15 @@
 package com.dlna.rucinema
 
+import com.dlna.rucinema.data.recentReleases
+import com.dlna.rucinema.data.resumePosition
 import android.os.Bundle
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.CompositionLocalProvider
+import com.dlna.rucinema.ui.components.LocalDetailsVisible
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -93,7 +102,8 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsState()
     val settings by viewModel.settingsRepository.settings.collectAsState()
     val favorites by viewModel.settingsRepository.favorites.collectAsState()
-    val history by viewModel.settingsRepository.history.collectAsState()
+    val progress by viewModel.settingsRepository.history.collectAsState()
+    val history = androidx.compose.runtime.remember(progress) { progress.recentReleases() }
     val userProfile by viewModel.settingsRepository.userProfile.collectAsState()
     val torrentState by viewModel.streamCoordinator.state.collectAsState()
 
@@ -110,31 +120,43 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
     }
 
     // 1. Fullscreen Built-in TV Cinema Video Player
+    val tabState = rememberSaveableStateHolder()
     val readyState = torrentState as? TorrentSessionState.Ready
     if (uiState.isPlayerFullscreenOpen && readyState != null) {
         val resumeMs = uiState.activePlayingRelease?.let { rel ->
-            history.firstOrNull {
+            progress.firstOrNull {
                 it.release.topicId == rel.topicId && it.lastFileIndex == readyState.file.index
-            }?.positionMs ?: 0L
+            }?.resumePosition() ?: 0L
         } ?: 0L
 
-        CinemaPlayerScreen(
-            movieTitle = readyState.title,
-            streamUrl = readyState.streamUrl,
-            activeFile = readyState.file,
-            allFiles = readyState.allFiles,
-            liveStats = readyState.stats,
-            initialPositionMs = resumeMs,
-            onSwitchEpisode = { nextFile -> viewModel.selectEpisodeToPlay(nextFile) },
-            onOpenInExternalPlayer = { posMs -> viewModel.openCurrentStreamInExternalPlayer(posMs) },
-            onSaveProgress = { posMs, durMs ->
-                viewModel.savePlaybackProgress(readyState.file, posMs, durMs)
-            },
-            onExitPlayer = { viewModel.exitPlayerAndStopStream() }
-        )
+        androidx.compose.runtime.key(readyState.streamUrl) {
+            CinemaPlayerScreen(
+                movieTitle = readyState.title,
+                streamUrl = readyState.streamUrl,
+                activeFile = readyState.file,
+                allFiles = readyState.allFiles,
+                liveStats = readyState.stats,
+                initialPositionMs = resumeMs,
+                onSwitchEpisode = { nextFile -> viewModel.selectEpisodeToPlay(nextFile) },
+                onOpenInExternalPlayer = { posMs -> viewModel.openCurrentStreamInExternalPlayer(posMs) },
+                onSaveProgress = { posMs, durMs ->
+                    viewModel.savePlaybackProgress(readyState.file, posMs, durMs)
+                },
+                onExitPlayer = { viewModel.exitPlayerAndStopStream() }
+            )
+        }
         return
     }
 
+    val selectedTab = remember { FocusRequester() }
+    val catalogFocused = remember { androidx.compose.runtime.mutableStateOf(false) }
+    val detailsVisible = uiState.selectedReleaseForDetails != null
+    LaunchedEffect(Unit) {
+        if (uiState.currentTab != TvNavTab.SETTINGS && !detailsVisible) selectedTab.requestFocus()
+    }
+    androidx.activity.compose.BackHandler(
+        enabled = catalogFocused.value && !detailsVisible && uiState.currentTab != TvNavTab.SETTINGS
+    ) { selectedTab.requestFocus() }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -143,6 +165,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
         Column(Modifier.fillMaxSize()) {
             // 2026 Floating Spatial Glass Top Bar with Center Capsule Dock + Right Account Pill
             TopSpatialNavigationHeader(
+                selectedTab = selectedTab,
                 currentTab = uiState.currentTab,
                 isLoggedIn = uiState.isLoggedIn,
                 username = userProfile?.username?.takeIf { it.isNotBlank() } ?: settings.rutrackerUsername,
@@ -151,112 +174,112 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
             )
 
             // Main Active Screen Content
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (uiState.currentTab) {
-                    TvNavTab.HOME -> {
-                        CinemaShelvesScreen(
-                            shelves = uiState.shelves,
-                            history = history,
-                            spotlightItem = uiState.spotlightItem,
-                            errorMessage = uiState.catalogError,
-                            isGlobalLoading = uiState.isGlobalLoading,
-                            qualityFilter = null,
-                            onQualityFilterChange = null,
-                            onItemFocused = viewModel::onPosterFocused,
-                            onRequestPrefetch = viewModel::requestPosterPrefetch,
-                            onOpenDetails = viewModel::openReleaseDetails,
-                            onQuickPlay = viewModel::quickPlayFromHero,
-                            onRetry = viewModel::loadCatalogFromRuTracker,
-                            onOpenBrowserVerify = { viewModel.openBrowserVerification() },
-                            onOpenSettings = { viewModel.selectTab(TvNavTab.SETTINGS) }
-                        )
-                    }
-
-                    TvNavTab.MOVIES, TvNavTab.SERIES -> {
-                        CinemaShelvesScreen(
-                            shelves = viewModel.shelvesForTab(uiState.currentTab, uiState.shelves),
-                            history = emptyList(),
-                            spotlightItem = uiState.spotlightItem,
-                            errorMessage = uiState.catalogError,
-                            isGlobalLoading = uiState.isGlobalLoading,
-                            qualityFilter = uiState.qualityFilter,
-                            onQualityFilterChange = viewModel::setQualityFilter,
-                            onItemFocused = viewModel::onPosterFocused,
-                            onRequestPrefetch = viewModel::requestPosterPrefetch,
-                            onOpenDetails = viewModel::openReleaseDetails,
-                            onQuickPlay = viewModel::quickPlayFromHero,
-                            onRetry = viewModel::loadCatalogFromRuTracker,
-                            onOpenBrowserVerify = { viewModel.openBrowserVerification() },
-                            onOpenSettings = { viewModel.selectTab(TvNavTab.SETTINGS) }
-                        )
-                    }
-
-                    TvNavTab.FORUMS -> {
-                        ForumIndexBrowserScreen(
-                            categories = uiState.forumCategories,
-                            selectedSection = uiState.selectedForumSection,
-                            sectionItems = uiState.forumSectionItems,
-                            isLoadingSection = uiState.isLoadingForumSection,
-                            onSelectSection = viewModel::selectForumSection,
-                            onItemFocused = viewModel::onPosterFocused,
-                            onRequestPrefetch = viewModel::requestPosterPrefetch,
-                            onOpenDetails = viewModel::openReleaseDetails
-                        )
-                    }
-
-                    TvNavTab.SEARCH -> {
-                        SearchScreen(
-                            query = uiState.searchQuery,
-                            results = uiState.searchResults,
-                            isSearching = uiState.isSearching,
-                            isLoggedIn = uiState.isLoggedIn,
-                            onQueryChange = viewModel::updateSearchQuery,
-                            onExecuteSearch = viewModel::executeSearch,
-                            onItemFocused = viewModel::onPosterFocused,
-                            onRequestPrefetch = viewModel::requestPosterPrefetch,
-                            onOpenDetails = viewModel::openReleaseDetails
-                        )
-                    }
-
-                    TvNavTab.FAVORITES -> {
-                        FavoritesScreen(
-                            favorites = favorites,
-                            history = history,
-                            onItemFocused = viewModel::onPosterFocused,
-                            onRequestPrefetch = viewModel::requestPosterPrefetch,
-                            onOpenDetails = viewModel::openReleaseDetails
-                        )
-                    }
-
-                    TvNavTab.SETTINGS -> {
-                        SettingsScreen(
-                            settings = settings,
-                            userProfile = userProfile,
-                            favoritesCount = favorites.size,
-                            watchedCount = history.size,
-                            isLoggedIn = uiState.isLoggedIn,
-                            isLoggingIn = uiState.isLoggingIn,
-                            isRefreshingProfile = uiState.isRefreshingProfile,
-                            statusBanner = uiState.settingsStatusBanner,
-                            cacheSizeFormatted = uiState.cacheSizeFormatted,
-                            phoneRemoteUrl = uiState.phoneRemoteUrl,
-                            qrCodeBitmap = uiState.qrCodeBitmap,
-                            onUpdateSettings = viewModel::updateAppSettings,
-                            onLoginRuTracker = viewModel::loginToRuTracker,
-                            onOpenBrowserLogin = {
-                                viewModel.openBrowserVerification(
-                                    targetPath = "login.php",
-                                    prefillUsername = settings.rutrackerUsername,
-                                    autoCloseOnLogin = true
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()
+                .onFocusChanged { catalogFocused.value = it.hasFocus }
+                .focusGroup()) {
+                CompositionLocalProvider(LocalDetailsVisible provides detailsVisible) {
+                    tabState.SaveableStateProvider(uiState.currentTab.name) {
+                        when (uiState.currentTab) {
+                            TvNavTab.HOME -> {
+                                CinemaShelvesScreen(
+                                    shelves = uiState.shelves,
+                                    history = history,
+                                    errorMessage = uiState.catalogError,
+                                    isGlobalLoading = uiState.isGlobalLoading,
+                                    qualityFilter = null,
+                                    onQualityFilterChange = null,
+                                    onRequestPrefetch = viewModel::requestPosterPrefetch,
+                                    onOpenDetails = viewModel::openReleaseDetails,
+                                    onQuickPlay = viewModel::quickPlayFromHero,
+                                    onRetry = viewModel::loadCatalogFromRuTracker,
+                                    onOpenBrowserVerify = { viewModel.openBrowserVerification() },
+                                    onOpenSettings = { viewModel.selectTab(TvNavTab.SETTINGS) }
                                 )
-                            },
-                            onOpenBrowserVerify = { viewModel.openBrowserVerification() },
-                            onRefreshProfile = { viewModel.refreshUserProfile(silent = false) },
-                            onLogoutRuTracker = viewModel::logoutRuTracker,
-                            onTestTorrServer = viewModel::testTorrServerConnection,
-                            onClearCache = viewModel::clearTorrentCache,
-                            onReloadCatalog = viewModel::loadCatalogFromRuTracker
-                        )
+                            }
+
+                            TvNavTab.MOVIES, TvNavTab.SERIES -> {
+                                CinemaShelvesScreen(
+                                    shelves = viewModel.shelvesForTab(uiState.currentTab, uiState.shelves),
+                                    history = emptyList(),
+                                    errorMessage = uiState.catalogError,
+                                    isGlobalLoading = uiState.isGlobalLoading,
+                                    qualityFilter = uiState.qualityFilter,
+                                    onQualityFilterChange = viewModel::setQualityFilter,
+                                    onRequestPrefetch = viewModel::requestPosterPrefetch,
+                                    onOpenDetails = viewModel::openReleaseDetails,
+                                    onQuickPlay = viewModel::quickPlayFromHero,
+                                    onRetry = viewModel::loadCatalogFromRuTracker,
+                                    onOpenBrowserVerify = { viewModel.openBrowserVerification() },
+                                    onOpenSettings = { viewModel.selectTab(TvNavTab.SETTINGS) }
+                                )
+                            }
+
+                            TvNavTab.FORUMS -> {
+                                ForumIndexBrowserScreen(
+                                    categories = uiState.forumCategories,
+                                    selectedSection = uiState.selectedForumSection,
+                                    sectionItems = uiState.forumSectionItems,
+                                    isLoadingSection = uiState.isLoadingForumSection,
+                                    onSelectSection = viewModel::selectForumSection,
+                                    onRequestPrefetch = viewModel::requestPosterPrefetch,
+                                    onOpenDetails = viewModel::openReleaseDetails
+                                )
+                            }
+
+                            TvNavTab.SEARCH -> {
+                                SearchScreen(
+                                    query = uiState.searchQuery,
+                                    results = uiState.searchResults,
+                                    isSearching = uiState.isSearching,
+                                    isLoggedIn = uiState.isLoggedIn,
+                                    onQueryChange = viewModel::updateSearchQuery,
+                                    onExecuteSearch = viewModel::executeSearch,
+                                    onRequestPrefetch = viewModel::requestPosterPrefetch,
+                                    onOpenDetails = viewModel::openReleaseDetails
+                                )
+                            }
+
+                            TvNavTab.FAVORITES -> {
+                                FavoritesScreen(
+                                    favorites = favorites,
+                                    history = history,
+                                    onRequestPrefetch = viewModel::requestPosterPrefetch,
+                                    onOpenDetails = viewModel::openReleaseDetails
+                                )
+                            }
+
+                            TvNavTab.SETTINGS -> {
+                                SettingsScreen(
+                                    settings = settings,
+                                    userProfile = userProfile,
+                                    favoritesCount = favorites.size,
+                                    watchedCount = history.size,
+                                    isLoggedIn = uiState.isLoggedIn,
+                                    isLoggingIn = uiState.isLoggingIn,
+                                    isRefreshingProfile = uiState.isRefreshingProfile,
+                                    statusBanner = uiState.settingsStatusBanner,
+                                    cacheSizeFormatted = uiState.cacheSizeFormatted,
+                                    onRemoteVisible = viewModel::setRemoteVisible,
+                                    phoneRemoteStatus = uiState.phoneRemoteStatus,
+                                    qrCodeBitmap = uiState.qrCodeBitmap,
+                                    onUpdateSettings = viewModel::updateAppSettings,
+                                    onLoginRuTracker = viewModel::loginToRuTracker,
+                                    onOpenBrowserLogin = {
+                                        viewModel.openBrowserVerification(
+                                            targetPath = "login.php",
+                                            prefillUsername = settings.rutrackerUsername,
+                                            autoCloseOnLogin = true
+                                        )
+                                    },
+                                    onOpenBrowserVerify = { viewModel.openBrowserVerification() },
+                                    onRefreshProfile = { viewModel.refreshUserProfile(silent = false) },
+                                    onLogoutRuTracker = viewModel::logoutRuTracker,
+                                    onTestTorrServer = viewModel::testTorrServerConnection,
+                                    onClearCache = viewModel::clearTorrentCache,
+                                    onReloadCatalog = viewModel::loadCatalogFromRuTracker
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -293,6 +316,8 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
         TorrentLoadingAndEpisodesOverlay(
             sessionState = torrentState,
             lastWatchedFileIndex = lastWatchedFileIdx,
+            episodeProgress = progress.filter { it.release.topicId == uiState.activePlayingRelease?.topicId }
+                .associate { it.lastFileIndex to it.positionMs },
             onSelectFile = { vf -> viewModel.selectEpisodeToPlay(vf) },
             onCancel = { viewModel.exitPlayerAndStopStream() }
         )
@@ -314,6 +339,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
 
 @Composable
 private fun TopSpatialNavigationHeader(
+    selectedTab: FocusRequester,
     currentTab: TvNavTab,
     isLoggedIn: Boolean,
     username: String,
@@ -388,6 +414,7 @@ private fun TopSpatialNavigationHeader(
                     TvNavTab.SETTINGS -> Icons.Default.Settings
                 }
                 GlassDockTab(
+                    modifier = if (currentTab == tab) Modifier.focusRequester(selectedTab) else Modifier,
                     title = label,
                     icon = icon,
                     isSelected = currentTab == tab,

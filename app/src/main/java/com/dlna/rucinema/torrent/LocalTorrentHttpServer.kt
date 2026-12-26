@@ -7,7 +7,7 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.URLEncoder
 
-interface PieceAvailabilityBridge {
+internal interface PieceAvailabilityBridge {
     val sessionId: String
     val targetFile: File
     val fileLength: Long
@@ -16,11 +16,12 @@ interface PieceAvailabilityBridge {
     val fileName: String
 
     fun hasPiece(pieceIndex: Int): Boolean
-    fun onReadRequest(fileByteOffset: Long)
+    val readers: ReaderOrder
+    fun onReadRequest(fileByteOffset: Long, reader: Long): Boolean
     fun flushDiskCache()
 }
 
-class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
+internal class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
 
     @Volatile
     private var activeBridge: PieceAvailabilityBridge? = null
@@ -64,7 +65,6 @@ class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
         val rangeHeader = session.headers["range"] ?: session.headers["Range"]
         val byteRange = HttpRangeParser.parse(rangeHeader, totalLen)
 
-        bridge.onReadRequest(byteRange.start)
 
         val stream = TorrentPieceInputStream(
             bridge = bridge,
@@ -92,11 +92,13 @@ private class TorrentPieceInputStream(
     private val endInclusive: Long
 ) : InputStream() {
 
+    private val reader = bridge.readers.open()
     private var currentOffset: Long = startOffset
 
     @Volatile
     private var closed: Boolean = false
     private var raf: RandomAccessFile? = null
+    private var openedFile: File? = null
     private var lastPrioritizedPiece: Int = -1
 
     override fun read(): Int {
@@ -116,14 +118,17 @@ private class TorrentPieceInputStream(
 
         if (targetPiece != lastPrioritizedPiece) {
             lastPrioritizedPiece = targetPiece
-            bridge.onReadRequest(currentOffset)
+            if (!bridge.onReadRequest(currentOffset, reader)) return -1
         }
 
         // Wait until libtorrent downloads and hash-verifies targetPiece
         var waitedMs = 0L
         while (!closed && !bridge.hasPiece(targetPiece)) {
+            // Release the old inode before a cache generation is replaced.
+            raf?.close()
+            raf = null
             if (waitedMs % 1500L == 0L) {
-                bridge.onReadRequest(currentOffset)
+                if (!bridge.onReadRequest(currentOffset, reader)) return -1
             }
             try {
                 Thread.sleep(60)
@@ -176,8 +181,10 @@ private class TorrentPieceInputStream(
             }
         }
         if (!file.exists()) return null
-        if (raf == null) {
+        if (raf == null || openedFile != file) {
+            raf?.close()
             raf = RandomAccessFile(file, "r")
+            openedFile = file
         }
         return raf
     }

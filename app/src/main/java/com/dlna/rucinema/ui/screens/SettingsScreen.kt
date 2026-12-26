@@ -46,7 +46,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
@@ -85,7 +84,8 @@ fun SettingsScreen(
     isRefreshingProfile: Boolean,
     statusBanner: String?,
     cacheSizeFormatted: String,
-    phoneRemoteUrl: String,
+    onRemoteVisible: (Boolean) -> Unit,
+    phoneRemoteStatus: String,
     qrCodeBitmap: Bitmap?,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onLoginRuTracker: (String, String) -> Unit,
@@ -464,63 +464,7 @@ fun SettingsScreen(
                     }
                 }
 
-                SettingsSubTab.REMOTE -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(bottom = 20.dp),
-                        horizontalArrangement = Arrangement.spacedBy(20.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        BentoCard(
-                            modifier = Modifier.width(290.dp),
-                            accentColor = CinemaColors.Gold
-                        ) {
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                if (qrCodeBitmap != null) {
-                                    Image(
-                                        bitmap = qrCodeBitmap.asImageBitmap(),
-                                        contentDescription = phoneRemoteUrl,
-                                        modifier = Modifier
-                                            .size(210.dp)
-                                            .clip(RoundedCornerShape(18.dp))
-                                            .background(Color.White)
-                                            .padding(10.dp)
-                                    )
-                                }
-                                Spacer(Modifier.height(12.dp))
-                                CinemaBadge(
-                                    text = phoneRemoteUrl,
-                                    backgroundColor = Color.White.copy(alpha = 0.08f),
-                                    textColor = CinemaColors.IceBlue
-                                )
-                            }
-                        }
-
-                        BentoCard(
-                            modifier = Modifier.weight(1f),
-                            title = "Веб-пульт управления со смартфона",
-                            subtitle = "Быстрый ввод текста и отправка фильмов по домашнему Wi-Fi",
-                            accentColor = CinemaColors.Emerald
-                        ) {
-                            Text(
-                                text = "Наведите камеру телефона на QR-код слева (телефон и Xiaomi Mi Box S должны быть в одной сети Wi-Fi):",
-                                color = CinemaColors.TextPrimary,
-                                fontSize = 14.sp
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = "1. Мгновенный запуск на ТВ: вставьте на телефоне любую ссылку rutracker.org/forum/viewtopic.php?t=... или magnet-ссылку — она сразу откроется на экране телевизора.\n2. Быстрая авторизация: введите логин/пароль или готовую cookie bb_session без экранной клавиатуры ТВ.\n3. Удалённая настройка прокси, зеркала и адреса TorrServer.",
-                                color = CinemaColors.TextSecondary,
-                                fontSize = 13.sp,
-                                lineHeight = 20.sp
-                            )
-                        }
-                    }
-                }
+                SettingsSubTab.REMOTE -> PhoneRemotePanel(phoneRemoteStatus, qrCodeBitmap, onRemoteVisible)
             }
         }
     }

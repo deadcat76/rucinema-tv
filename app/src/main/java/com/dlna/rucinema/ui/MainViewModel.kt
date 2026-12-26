@@ -17,8 +17,7 @@ import com.dlna.rucinema.data.model.TorrentVideoFile
 import com.dlna.rucinema.data.parser.RuTrackerHtmlParser
 import com.dlna.rucinema.network.LoginResult
 import com.dlna.rucinema.remote.PhoneRemoteCommand
-import com.dlna.rucinema.remote.QrCodeGenerator
-import com.dlna.rucinema.remote.RemoteConfigWebServer
+import com.dlna.rucinema.remote.PhoneRemoteSession
 import com.dlna.rucinema.torrent.TorrentSessionState
 import com.dlna.rucinema.ui.screens.CollectionShelfState
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +32,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 enum class TvNavTab(val title: String) {
     HOME("Главная"),
@@ -58,7 +58,6 @@ data class CinemaUiState(
     val selectedForumSection: ForumSection? = null,
     val forumSectionItems: List<ReleaseItem> = emptyList(),
     val isLoadingForumSection: Boolean = false,
-    val spotlightItem: ReleaseItem? = null,
     val qualityFilter: String? = null,
     val isGlobalLoading: Boolean = true,
     val catalogError: String? = null,
@@ -80,7 +79,7 @@ data class CinemaUiState(
     val isRefreshingProfile: Boolean = false,
     val settingsStatusBanner: String? = null,
     val cacheSizeFormatted: String = "0 МБ",
-    val phoneRemoteUrl: String = "http://127.0.0.1:8095",
+    val phoneRemoteStatus: String = "Запуск пульта…",
     val qrCodeBitmap: Bitmap? = null
 )
 
@@ -103,12 +102,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _externalPlayerEvents = MutableSharedFlow<ExternalPlayerRequest>(extraBufferCapacity = 1)
     val externalPlayerEvents: SharedFlow<ExternalPlayerRequest> = _externalPlayerEvents.asSharedFlow()
 
-    private var remoteWebServer: RemoteConfigWebServer? = null
-    private var lastLaunchedExternalStreamUrl: String? = null
+    private var remoteJob: Job? = null
+    private val externalLaunch = ExternalLaunchGate()
+    private var detailJob: Job? = null
+    private var searchJob: Job? = null
     private var catalogLoadJob: Job? = null
 
     init {
-        startPhoneRemoteWebServer()
         observePosterEnrichments()
         observeTorrentSessionForPlayback()
         refreshCacheSize()
@@ -118,26 +118,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadCatalogFromRuTracker()
     }
 
-    private fun startPhoneRemoteWebServer() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val server = RemoteConfigWebServer(
-                port = 8095,
-                settingsRepository = settingsRepository,
-                onCommand = { cmd -> handlePhoneRemoteCommand(cmd) }
-            )
-            val port = server.startSafely()
-            val finalServer = if (port > 0) {
-                server
-            } else {
-                RemoteConfigWebServer(0, settingsRepository) { handlePhoneRemoteCommand(it) }.also {
-                    it.startSafely()
-                }
-            }
-            remoteWebServer = finalServer
-            val url = finalServer.getAccessUrl()
-            val qr = QrCodeGenerator.generate(url, 360)
-            _uiState.update {
-                it.copy(phoneRemoteUrl = url, qrCodeBitmap = qr)
+    fun setRemoteVisible(visible: Boolean) {
+        remoteJob?.cancel()
+        remoteJob = null
+        _uiState.update { it.copy(phoneRemoteStatus = "Запуск пульта…", qrCodeBitmap = null) }
+        if (visible) remoteJob = viewModelScope.launch {
+            PhoneRemoteSession(settingsRepository, ::handlePhoneRemoteCommand).serve { status, qr ->
+                _uiState.update { it.copy(phoneRemoteStatus = status, qrCodeBitmap = qr) }
             }
         }
     }
@@ -169,7 +156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         cleanTitle = cmd.title,
                         magnetUri = cmd.magnetUri
                     )
-                    lastLaunchedExternalStreamUrl = null
+                    externalLaunch.reset()
                     _uiState.update {
                         it.copy(
                             activePlayingRelease = directRelease,
@@ -203,19 +190,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun observePosterEnrichments() {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
+            var previous = emptyMap<String, EnrichedTopicMeta>()
             ruTrackerRepository.enrichedMeta.collect { metaMap ->
-                if (metaMap.isEmpty()) return@collect
+                val changed = metaMap.filter { (id, value) -> previous[id] != value }
+                previous = metaMap
+                if (changed.isEmpty()) return@collect
                 _uiState.update { state ->
                     state.copy(
                         shelves = state.shelves.map { shelf ->
-                            shelf.copy(items = shelf.items.map { applyMeta(it, metaMap) })
+                            if (shelf.items.none { it.topicId in changed }) shelf
+                            else shelf.copy(items = shelf.items.map { applyMeta(it, changed) })
                         },
-                        forumSectionItems = state.forumSectionItems.map { applyMeta(it, metaMap) },
-                        searchResults = state.searchResults.map { applyMeta(it, metaMap) },
-                        spotlightItem = state.spotlightItem?.let { applyMeta(it, metaMap) }
+                        forumSectionItems = state.forumSectionItems.map { applyMeta(it, changed) },
+                        searchResults = state.searchResults.map { applyMeta(it, changed) },
                     )
                 }
+                kotlinx.coroutines.delay(160) // Conflate bursts of poster updates.
             }
         }
     }
@@ -239,8 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (!state.isPlayerFullscreenOpen) {
                             _uiState.update { it.copy(isPlayerFullscreenOpen = true) }
                         }
-                    } else if (lastLaunchedExternalStreamUrl != session.streamUrl) {
-                        lastLaunchedExternalStreamUrl = session.streamUrl
+                    } else if (externalLaunch.claim(session.streamUrl)) {
                         val resumeMs = state.activePlayingRelease?.let { rel ->
                             settingsRepository.history.value
                                 .firstOrNull { it.release.topicId == rel.topicId && it.lastFileIndex == session.file.index }
@@ -396,10 +386,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 shelf
                             }
                         }
-                        val firstSpot = state.spotlightItem ?: releases.firstOrNull()
                         state.copy(
                             shelves = updatedShelves,
-                            spotlightItem = firstSpot,
                             isGlobalLoading = updatedShelves.any { it.isLoading }
                         )
                     }
@@ -442,10 +430,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(qualityFilter = filter) }
     }
 
-    fun onPosterFocused(item: ReleaseItem) {
-        _uiState.update { it.copy(spotlightItem = item) }
-    }
-
     fun requestPosterPrefetch(item: ReleaseItem) {
         ruTrackerRepository.requestPosterPrefetch(item)
     }
@@ -472,8 +456,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return
         _uiState.update { it.copy(isSearching = true) }
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
             val results = runCatching { ruTrackerRepository.search(trimmed) }.getOrDefault(emptyList())
+            if (!isActive) return@launch
             _uiState.update {
                 it.copy(searchResults = results, isSearching = false)
             }
@@ -489,9 +475,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 topicDetailsError = null
             )
         }
-        viewModelScope.launch {
+        detailJob?.cancel()
+        detailJob = viewModelScope.launch {
             runCatching { ruTrackerRepository.loadTopicDetails(item.topicId, item) }
                 .onSuccess { details ->
+                    if (!isActive) return@onSuccess
                     _uiState.update {
                         it.copy(
                             selectedReleaseForDetails = details.release,
@@ -501,6 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    if (!isActive) return@onFailure
                     _uiState.update {
                         it.copy(
                             isLoadingTopicDetails = false,
@@ -512,6 +501,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeReleaseDetails() {
+        detailJob?.cancel()
         _uiState.update {
             it.copy(
                 selectedReleaseForDetails = null,
@@ -545,7 +535,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         useBuiltInPlayer: Boolean,
         preferredFileIndex: Int?
     ) {
-        lastLaunchedExternalStreamUrl = null
+        externalLaunch.reset()
         _uiState.update {
             it.copy(
                 activePlayingRelease = details.release,
@@ -555,6 +545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val referer = "${settingsRepository.settings.value.forumBaseUrl}/viewtopic.php?t=${details.release.topicId}"
         streamCoordinator.startStream(
+            topicId = details.release.topicId,
             title = details.release.cleanTitle,
             magnetUri = details.magnetUri,
             torrentDownloadUrl = details.torrentDownloadUrl,
@@ -565,13 +556,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectEpisodeToPlay(file: TorrentVideoFile) {
-        lastLaunchedExternalStreamUrl = null
+        externalLaunch.reset()
         streamCoordinator.selectEpisodeOrFile(file)
     }
 
     fun openCurrentStreamInExternalPlayer(currentPositionMs: Long) {
         val session = streamCoordinator.state.value
-        if (session is TorrentSessionState.Ready) {
+        if (session is TorrentSessionState.Ready && externalLaunch.claim(session.streamUrl)) {
             _uiState.update { it.copy(isPlayerFullscreenOpen = false, openInBuiltInPlayerWhenReady = false) }
             _externalPlayerEvents.tryEmit(
                 ExternalPlayerRequest(
@@ -585,6 +576,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long) {
+        if (durationMs <= 0L && positionMs <= 10_000L) return
         val release = _uiState.value.activePlayingRelease ?: return
         settingsRepository.recordWatchProgress(
             release = release,
@@ -733,7 +725,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        runCatching { remoteWebServer?.stop() }
+        remoteJob?.cancel()
         streamCoordinator.stopSession()
         super.onCleared()
     }

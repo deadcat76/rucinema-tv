@@ -18,6 +18,8 @@ class RemoteConfigWebServer(
     private val onCommand: (PhoneRemoteCommand) -> Unit
 ) : NanoHTTPD(port) {
 
+    private val access = RemoteAccess()
+
     fun startSafely(): Int {
         if (!isAlive) {
             runCatching { start(SOCKET_READ_TIMEOUT, true) }
@@ -32,18 +34,24 @@ class RemoteConfigWebServer(
     fun getAccessUrl(): String {
         val ip = QrCodeGenerator.getLocalWifiIpAddress()
         val p = if (listeningPort > 0) listeningPort else 8095
-        return "http://$ip:$p"
+        return "http://$ip:$p${access.path}"
     }
 
     override fun serve(session: IHTTPSession): Response {
+        val route = access.route(session.uri, session.method.name)
+            ?: return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "Scan the QR code on TV")
         var flashMessage: String? = null
 
         if (session.method == Method.POST) {
             val files = HashMap<String, String>()
-            runCatching { session.parseBody(files) }
+            try {
+                session.parseBody(files)
+            } catch (_: Exception) {
+                return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Invalid form")
+            }
             val params: Map<String, String> = session.parameters.mapValues { it.value.firstOrNull().orEmpty() }
 
-            when (session.uri) {
+            when (route) {
                 "/play" -> {
                     val raw = params["target"]?.trim().orEmpty()
                     if (raw.startsWith("magnet:", ignoreCase = true)) {
@@ -107,7 +115,11 @@ class RemoteConfigWebServer(
         }
 
         val html = renderMobileHtml(flashMessage)
-        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+        return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html).apply {
+            addHeader("Cache-Control", "no-store")
+            addHeader("Referrer-Policy", "no-referrer")
+            addHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+        }
     }
 
     private fun renderMobileHtml(flash: String?): String {
@@ -147,7 +159,7 @@ class RemoteConfigWebServer(
 
   <div class="card">
     <h2>▶ Быстрый запуск на экране ТВ</h2>
-    <form method="POST" action="/play">
+    <form method="POST" action="${access.path}/play">
       <label>Ссылка viewtopic.php, Magnet-ссылка или поисковый запрос</label>
       <input name="target" placeholder="https://rutracker.org/forum/viewtopic.php?t=... или magnet:?xt=..." required/>
       <button type="submit">Открыть на телевизоре</button>
@@ -156,7 +168,7 @@ class RemoteConfigWebServer(
 
   <div class="card">
     <h2>🔑 Вход в аккаунт RuTracker</h2>
-    <form method="POST" action="/login">
+    <form method="POST" action="${access.path}/login">
       <label>Логин RuTracker</label>
       <input name="rtUser" value="${escapeHtml(s.rutrackerUsername)}" placeholder="Ваш логин"/>
       <label>Пароль</label>
@@ -167,7 +179,7 @@ class RemoteConfigWebServer(
 
   <div class="card">
     <h2>🌐 Зеркало, Прокси, Cookie и TorrServer</h2>
-    <form method="POST" action="/save-network">
+    <form method="POST" action="${access.path}/save-network">
       <label>Зеркало RuTracker</label>
       <input name="baseUrl" value="${escapeHtml(s.baseUrl)}"/>
 
@@ -191,7 +203,7 @@ class RemoteConfigWebServer(
       <input type="password" name="proxyPassword" placeholder="Оставьте пустым чтобы не менять"/>
 
       <label>Готовая cookie bb_session (если на сайте включена капча при входе)</label>
-      <input name="sessionCookie" value="${escapeHtml(s.rutrackerSessionCookie)}" placeholder="Значение cookie bb_session"/>
+      <input type="password" name="sessionCookie" autocomplete="off" placeholder="Оставьте пустым, чтобы сохранить текущую сессию"/>
 
       <label>Движок потоковой передачи торрентов</label>
       <select name="streamMode">

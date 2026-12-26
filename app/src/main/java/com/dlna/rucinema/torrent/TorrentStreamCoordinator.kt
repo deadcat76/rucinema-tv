@@ -50,6 +50,7 @@ class TorrentStreamCoordinator(
         torrentDownloadUrl: String?,
         posterUrl: String?,
         refererUrl: String?,
+        topicId: String? = null,
         preferredFileIndex: Int? = null
     ) {
         if (magnetUri.isNullOrBlank() && torrentDownloadUrl.isNullOrBlank()) {
@@ -73,6 +74,7 @@ class TorrentStreamCoordinator(
                 )
             } else {
                 builtInEngine.startTorrentSession(
+                    topicId = topicId,
                     title = title,
                     magnetUri = magnetUri,
                     torrentDownloadUrl = torrentDownloadUrl,

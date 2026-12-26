@@ -111,10 +111,7 @@ class SettingsRepository(context: Context) {
         positionMs: Long,
         durationMs: Long
     ) {
-        val current = _history.value.toMutableList()
-        current.removeAll { it.release.topicId == release.topicId }
-        current.add(
-            0,
+        val trimmed = _history.value.record(
             WatchHistoryItem(
                 release = release,
                 lastFileIndex = fileIndex,
@@ -124,7 +121,6 @@ class SettingsRepository(context: Context) {
                 updatedAtEpochMs = System.currentTimeMillis()
             )
         )
-        val trimmed = current.take(30)
         saveHistory(trimmed)
         _history.value = trimmed
     }

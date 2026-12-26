@@ -20,6 +20,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -41,14 +44,27 @@ class RuTrackerRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val prefetchSemaphore = Semaphore(3)
     private val inFlightPrefetches = ConcurrentHashMap.newKeySet<String>()
-    private val topicDetailsCache = ConcurrentHashMap<String, TopicDetails>()
+    private val topicLocks = Array(64) { Mutex() }
+    private val topicDetailsCache = RecentCache<TopicDetails>(64)
     private val metaCacheFile = File(context.cacheDir, "rutracker_poster_meta_v1.json")
 
     private val _enrichedMeta = MutableStateFlow<Map<String, EnrichedTopicMeta>>(loadMetaCacheFromDisk())
     val enrichedMeta: StateFlow<Map<String, EnrichedTopicMeta>> = _enrichedMeta.asStateFlow()
 
     // Cached releases across loaded shelves for instant Guest-mode fallback search
-    private val indexedGuestReleases = ConcurrentHashMap<String, ReleaseItem>()
+    private val guestCatalog = GuestCatalog()
+    @Volatile private var extraForums = emptyList<String>()
+    private val pageSlots = Semaphore(2)
+    private val searchedPages = RecentCache<Long>(40)
+
+    init {
+        repoScope.launch {
+            _enrichedMeta.drop(1).collect {
+                kotlinx.coroutines.delay(800)
+                saveMetaCacheToDisk(_enrichedMeta.value)
+            }
+        }
+    }
 
     private fun forumBase(): String = settingsRepository.settings.value.forumBaseUrl
 
@@ -72,6 +88,7 @@ class RuTrackerRepository(
 
             val categories = RuTrackerHtmlParser.parseIndexPage(html, "$base/")
             val collections = RuTrackerHtmlParser.buildCollectionsFromIndex(categories)
+            extraForums = collections.flatMap { it.forumIds.drop(2) }.distinct()
             categories to collections
         }
 
@@ -146,7 +163,7 @@ class RuTrackerRepository(
             .take(36)
             .map { applyCachedMeta(it) }
 
-        merged.forEach { indexedGuestReleases[it.topicId] = it }
+        fetchedLists.flatten().forEach(guestCatalog::add)
         merged
     }
 
@@ -167,7 +184,7 @@ class RuTrackerRepository(
         val list = fetchReleasesFromForum(forumId, forumBase())
             .sortedByDescending { it.seeders }
             .map { applyCachedMeta(it) }
-        list.forEach { indexedGuestReleases[it.topicId] = it }
+        list.forEach(guestCatalog::add)
         list
     }
 
@@ -239,15 +256,35 @@ class RuTrackerRepository(
             }
         }
 
-        // Guest-mode search fallback across already-loaded + cinema subforums
-        val tokens = trimmed.lowercase().split(' ').filter { it.isNotBlank() }
-        indexedGuestReleases.values
-            .filter { item ->
-                val hay = "${item.rawTitle} ${item.genres.orEmpty()} ${item.countries.orEmpty()}".lowercase()
-                tokens.all { hay.contains(it) }
+        // Supplement the local index with public boards outside the home shelves.
+        val local = guestCatalog.search(trimmed)
+        if (local.size < 10) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val forums = extraForums.ifEmpty {
+                RuTrackerHtmlParser.defaultCollections.flatMap { it.forumIds.drop(2) }.distinct()
             }
-            .sortedByDescending { it.seeders }
-            .map { applyCachedMeta(it) }
+            kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                forums.filter { now - (searchedPages["$base/$it"] ?: -300000L) >= 300000L }
+                    .take(4).map { id ->
+                        async {
+                            pageSlots.withPermit {
+                                val html = try {
+                                    networkManager.getHtml("$base/viewforum.php?f=$id", referer = "$base/index.php", timeoutMs = 2100L)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    return@withPermit
+                                }
+                                val topics = RuTrackerHtmlParser.parseForumPage(html, "$base/", id).topics
+                                topics.forEach(guestCatalog::add)
+                                if (topics.isNotEmpty()) searchedPages["$base/$id"] = now
+                            }
+                        }
+                    }.awaitAll()
+            }
+        }
+        (local + guestCatalog.search(trimmed)).distinctBy { it.topicId }
+            .sortedByDescending { it.seeders }.take(50).map { applyCachedMeta(it) }
     }
 
     /**
@@ -255,26 +292,30 @@ class RuTrackerRepository(
      */
     suspend fun loadTopicDetails(topicId: String, fallbackItem: ReleaseItem? = null): TopicDetails =
         withContext(Dispatchers.IO) {
-            topicDetailsCache[topicId]?.let { return@withContext it }
-
             val base = forumBase()
-            val url = "$base/viewtopic.php?t=$topicId"
-            val html = networkManager.getHtml(url, referer = "$base/index.php")
-            val details = RuTrackerHtmlParser.parseTopicDetails(html, "$base/", fallbackItem)
+            val cacheKey = "$base/${networkManager.hasActiveSession()}/$topicId"
+            topicDetailsCache[cacheKey]?.let { return@withContext it }
+            // A card can open while its poster is being prefetched.
+            topicLocks[cacheKey.hashCode().and(63)].withLock {
+                topicDetailsCache[cacheKey]?.let { return@withLock it }
+                val url = "$base/viewtopic.php?t=$topicId"
+                val html = networkManager.getHtml(url, referer = "$base/index.php")
+                val details = RuTrackerHtmlParser.parseTopicDetails(html, "$base/", fallbackItem)
 
-            topicDetailsCache[topicId] = details
-            cacheEnrichedMeta(
-                topicId = topicId,
-                meta = EnrichedTopicMeta(
-                    posterUrl = details.posterUrl,
-                    magnetUri = details.magnetUri,
-                    ratingKp = details.release.ratingKp,
-                    ratingImdb = details.release.ratingImdb
+                topicDetailsCache[cacheKey] = details
+                cacheEnrichedMeta(
+                    topicId = topicId,
+                    meta = EnrichedTopicMeta(
+                        posterUrl = details.posterUrl,
+                        magnetUri = details.magnetUri,
+                        ratingKp = details.release.ratingKp,
+                        ratingImdb = details.release.ratingImdb
+                    )
                 )
-            )
-            indexedGuestReleases[topicId] = details.release
-            settingsRepository.updateFavoriteMetadata(details.release)
-            details
+                guestCatalog.add(details.release)
+                settingsRepository.updateFavoriteMetadata(details.release)
+                details
+            }
         }
 
     /**
@@ -317,7 +358,6 @@ class RuTrackerRepository(
                 val eldestKey = updated.keys.firstOrNull() ?: break
                 updated.remove(eldestKey)
             }
-            saveMetaCacheToDisk(updated)
             updated
         }
     }

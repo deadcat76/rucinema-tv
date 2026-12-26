@@ -34,7 +34,7 @@ class RuCinemaApp : Application(), ImageLoaderFactory {
         // Delegates every poster/screenshot HTTP call dynamically to NetworkManager's proxy-aware OkHttpClient
         return ImageLoader.Builder(this)
             .callFactory { request -> networkManager.getClient().newCall(request) }
-            .crossfade(true)
+            .crossfade(false)
             .build()
     }
 }

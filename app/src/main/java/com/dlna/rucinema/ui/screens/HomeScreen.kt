@@ -45,6 +45,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
+import com.dlna.rucinema.ui.components.rememberDetailsOrigin
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -77,12 +79,10 @@ data class CollectionShelfState(
 fun CinemaShelvesScreen(
     shelves: List<CollectionShelfState>,
     history: List<WatchHistoryItem>,
-    spotlightItem: ReleaseItem?,
     errorMessage: String?,
     isGlobalLoading: Boolean,
     qualityFilter: String?,
     onQualityFilterChange: ((String?) -> Unit)? = null,
-    onItemFocused: (ReleaseItem) -> Unit,
     onRequestPrefetch: (ReleaseItem) -> Unit,
     onOpenDetails: (ReleaseItem) -> Unit,
     onQuickPlay: (ReleaseItem) -> Unit,
@@ -90,6 +90,13 @@ fun CinemaShelvesScreen(
     onOpenBrowserVerify: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val highlighted = remember(qualityFilter) { mutableStateOf<ReleaseItem?>(null) }
+    val onItemFocused: (ReleaseItem) -> Unit = remember(highlighted) { { highlighted.value = it } }
+    val visibleShelves = remember(shelves, qualityFilter) {
+        if (qualityFilter == null) shelves else shelves.map { shelf ->
+            shelf.copy(items = shelf.items.filter { it.matchesFilter(qualityFilter) })
+        }
+    }
     val allShelvesDoneAndEmpty = !isGlobalLoading && shelves.all { it.items.isEmpty() && !it.isLoading }
     if ((errorMessage != null && shelves.all { it.items.isEmpty() && !it.isLoading }) || allShelvesDoneAndEmpty) {
         val displayError = errorMessage
@@ -147,7 +154,7 @@ fun CinemaShelvesScreen(
     ) {
         // 2026 Ambient Cinema Showcase Stage
         item(key = "hero_banner") {
-            val hero = spotlightItem ?: shelves.firstNotNullOfOrNull { it.items.firstOrNull() }
+            val hero = highlighted.value ?: visibleShelves.firstNotNullOfOrNull { it.items.firstOrNull() }
             if (hero != null) {
                 HeroSpotlightBanner(
                     item = hero,
@@ -156,6 +163,9 @@ fun CinemaShelvesScreen(
                 )
             } else if (isGlobalLoading) {
                 ShimmerHeroPlaceholder()
+            } else if (qualityFilter != null) {
+                Text("Нет релизов по этому фильтру. Выберите другой фильтр.",
+                    modifier = Modifier.padding(horizontal = 32.dp), color = CinemaColors.TextSecondary)
             }
         }
 
@@ -196,8 +206,8 @@ fun CinemaShelvesScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 32.dp),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        contentPadding = PaddingValues(horizontal = 26.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(history, key = { "hist_${it.release.topicId}" }) { h ->
                             val resumeMin = (h.positionMs / 60000L).toInt()
@@ -208,6 +218,7 @@ fun CinemaShelvesScreen(
                                 if (resumeMin > 0) append("с $resumeMin мин.") else append("Недавно")
                             }
                             TvPosterCard(
+                                shelfPadding = 6.dp,
                                 item = h.release,
                                 onFocused = onItemFocused,
                                 onRequestPrefetch = onRequestPrefetch,
@@ -221,17 +232,8 @@ fun CinemaShelvesScreen(
         }
 
         // Curated Cinema & Series Shelves
-        items(shelves, key = { it.collection.id }) { shelf ->
-            val filteredItems = if (qualityFilter == null) {
-                shelf.items
-            } else {
-                shelf.items.filter { item ->
-                    item.qualityBadge.contains(qualityFilter, ignoreCase = true) ||
-                        item.audioBadge?.contains(qualityFilter, ignoreCase = true) == true ||
-                        item.rawTitle.contains(qualityFilter, ignoreCase = true)
-                }
-            }
-
+        items(visibleShelves, key = { it.collection.id }) { shelf ->
+            val filteredItems = shelf.items
             if (filteredItems.isNotEmpty() || shelf.isLoading) {
                 Column {
                     val accent = when {
@@ -265,11 +267,12 @@ fun CinemaShelvesScreen(
                         }
                     } else {
                         LazyRow(
-                            contentPadding = PaddingValues(horizontal = 32.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            contentPadding = PaddingValues(horizontal = 26.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             items(filteredItems, key = { "${shelf.collection.id}_${it.topicId}" }) { item ->
                                 TvPosterCard(
+                                    shelfPadding = 6.dp,
                                     item = item,
                                     onFocused = onItemFocused,
                                     onRequestPrefetch = onRequestPrefetch,
@@ -371,6 +374,7 @@ private fun HeroSpotlightBanner(
     onPlayClick: () -> Unit,
     onDetailsClick: () -> Unit
 ) {
+    val (origin, rememberOrigin) = rememberDetailsOrigin()
     val shape = RoundedCornerShape(26.dp)
     val auraBrush = remember(item.topicId) { CinemaColors.ambientAura(item.cleanTitle.hashCode()) }
 
@@ -528,7 +532,8 @@ private fun HeroSpotlightBanner(
                 TvActionButton(
                     text = if (item.isSeries) "О сериале и выбор серии" else "Подробнее о раздаче",
                     icon = Icons.Default.Info,
-                    onClick = onDetailsClick
+                    modifier = Modifier.focusRequester(origin),
+                onClick = { rememberOrigin(); onDetailsClick() }
                 )
             }
         }
@@ -545,7 +550,6 @@ fun ForumIndexBrowserScreen(
     sectionItems: List<ReleaseItem>,
     isLoadingSection: Boolean,
     onSelectSection: (ForumSection) -> Unit,
-    onItemFocused: (ReleaseItem) -> Unit,
     onRequestPrefetch: (ReleaseItem) -> Unit,
     onOpenDetails: (ReleaseItem) -> Unit
 ) {
@@ -653,7 +657,6 @@ fun ForumIndexBrowserScreen(
                             items(sectionItems, key = { it.topicId }) { item ->
                                 TvPosterCard(
                                     item = item,
-                                    onFocused = onItemFocused,
                                     onRequestPrefetch = onRequestPrefetch,
                                     onClick = onOpenDetails
                                 )
@@ -674,7 +677,6 @@ fun SearchScreen(
     isLoggedIn: Boolean,
     onQueryChange: (String) -> Unit,
     onExecuteSearch: (String) -> Unit,
-    onItemFocused: (ReleaseItem) -> Unit,
     onRequestPrefetch: (ReleaseItem) -> Unit,
     onOpenDetails: (ReleaseItem) -> Unit
 ) {
@@ -786,7 +788,6 @@ fun SearchScreen(
                     items(results, key = { it.topicId }) { item ->
                         TvPosterCard(
                             item = item,
-                            onFocused = onItemFocused,
                             onRequestPrefetch = onRequestPrefetch,
                             onClick = onOpenDetails
                         )
@@ -801,11 +802,10 @@ fun SearchScreen(
 fun FavoritesScreen(
     favorites: List<ReleaseItem>,
     history: List<WatchHistoryItem>,
-    onItemFocused: (ReleaseItem) -> Unit,
     onRequestPrefetch: (ReleaseItem) -> Unit,
     onOpenDetails: (ReleaseItem) -> Unit
 ) {
-    var showHistoryTab by remember { mutableStateOf(false) }
+    var showHistoryTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -851,7 +851,6 @@ fun FavoritesScreen(
                 items(list, key = { it.topicId }) { item ->
                     TvPosterCard(
                         item = item,
-                        onFocused = onItemFocused,
                         onRequestPrefetch = onRequestPrefetch,
                         onClick = onOpenDetails
                     )

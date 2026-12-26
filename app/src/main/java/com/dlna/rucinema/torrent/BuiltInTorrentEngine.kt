@@ -1,8 +1,8 @@
 package com.dlna.rucinema.torrent
 
 import android.content.Context
-import android.os.StatFs
 import com.dlna.rucinema.data.SettingsRepository
+import com.dlna.rucinema.data.resumePosition
 import com.dlna.rucinema.data.model.TorrentVideoFile
 import com.dlna.rucinema.network.DirectInterfaceStatus
 import com.dlna.rucinema.network.NetworkManager
@@ -52,6 +52,7 @@ class BuiltInTorrentEngine(
         File(it, "torrent_stream_cache")
     }
 
+    private val cache = StreamCache(rootCacheDir) { settingsRepository.settings.value.maxCacheSizeMb }
     private val sessionManager = SessionManager()
     private val localHttpServer = LocalTorrentHttpServer()
 
@@ -71,10 +72,13 @@ class BuiltInTorrentEngine(
     private var currentVideoFiles: List<TorrentVideoFile> = emptyList()
 
     @Volatile
-    private var currentTitle: String = ""
+    private var currentTopicId: String? = null
 
     @Volatile
-    private var lastDeadlineAnchorPiece: Int = -1000
+    private var currentTitle: String = ""
+
+    private val sessionLock = Any()
+    @Volatile private var activeWindow: DownloadWindow? = null
 
     @Volatile
     private var activeEngineModeBadge: String = "Встроенный (libtorrent)"
@@ -154,6 +158,7 @@ class BuiltInTorrentEngine(
     }
 
     suspend fun startTorrentSession(
+        topicId: String?,
         title: String,
         magnetUri: String?,
         torrentDownloadUrl: String?,
@@ -164,6 +169,7 @@ class BuiltInTorrentEngine(
         enforceStorageBudget()
         ensureSessionStarted()
 
+        currentTopicId = topicId
         currentTitle = title
         _state.value = TorrentSessionState.ResolvingMetadata(
             title = title,
@@ -214,7 +220,11 @@ class BuiltInTorrentEngine(
             return@withContext
         }
 
-        monitorJob?.cancel()
+        synchronized(sessionLock) {
+            activeWindow = null
+            monitorJob?.cancel()
+            localHttpServer.clearStream()
+        }
         ensureSessionStarted()
 
         // Remove previous handle if switching episodes so we can strictly isolate storage to ONLY this episode
@@ -230,7 +240,14 @@ class BuiltInTorrentEngine(
         }
         enforceStorageBudget()
 
-        val sessionFolder = File(rootCacheDir, "stream_${System.currentTimeMillis()}").apply { mkdirs() }
+        val pieceLen = ti.pieceLength().toLong().coerceAtLeast(16384L)
+        val minimum = maxOf(96 * MIB, pieceLen * 5)
+        cache.prune(minimum, null)
+        if (cache.remaining() < minimum) {
+            _state.value = TorrentSessionState.Error("Недостаточно места для буфера. Освободите место или выберите TorrServer.")
+            return@withContext
+        }
+        val sessionFolder = File(rootCacheDir, "stream_${UUID.randomUUID()}").apply { mkdirs() }
         currentSaveDir = sessionFolder
 
         // Ignore ALL files except the chosen movie/episode (critical for 8 GB Xiaomi Mi Box S!)
@@ -252,10 +269,10 @@ class BuiltInTorrentEngine(
         currentInfoHash = hash
 
         var handle: TorrentHandle? = null
-        repeat(30) {
+        for (attempt in 1..60) {
             handle = sessionManager.find(hash)
-            if (handle?.isValid == true) return@repeat
-            delay(100)
+            if (handle?.isValid == true) break
+            delay(50)
         }
         val validHandle = handle?.takeIf { it.isValid } ?: run {
             _state.value = TorrentSessionState.Error("Не удалось инициализировать поток libtorrent.")
@@ -268,35 +285,41 @@ class BuiltInTorrentEngine(
         val fs = ti.files()
         val fileOffset = fs.fileOffset(videoFile.index)
         val fileSize = fs.fileSize(videoFile.index)
-        val pieceLen = ti.pieceLength().toLong().coerceAtLeast(16384L)
         val firstPiece = (fileOffset / pieceLen).toInt()
         val lastPiece = ((fileOffset + (fileSize - 1L).coerceAtLeast(0L)) / pieceLen).toInt()
 
-        // Prioritize opening pieces + final 2 pieces (MKV Cues / MP4 moov atom)
-        lastDeadlineAnchorPiece = -1000
-        prioritizeWindow(validHandle, firstPiece, firstPiece, lastPiece, pieceLen)
+        val window = DownloadWindow(
+            ti, videoFile.index, firstPiece, lastPiece, pieceLen, sessionFolder, priorities
+        )
+        activeWindow = window
+        window.prioritize(validHandle, firstPiece)
 
-        val targetDiskFile = File(sessionFolder, fs.filePath(videoFile.index))
         val sessionId = UUID.randomUUID().toString().take(8)
 
         val bridge = object : PieceAvailabilityBridge {
             override val sessionId: String = sessionId
-            override val targetFile: File = targetDiskFile
+            override val targetFile: File get() = window.file
             override val fileLength: Long = fileSize
             override val fileTorrentOffset: Long = fileOffset
             override val pieceLength: Long = pieceLen
             override val fileName: String = videoFile.name
 
             override fun hasPiece(pieceIndex: Int): Boolean {
+                if (activeWindow !== window || window.rotating) return false
                 val h = sessionManager.find(hash) ?: return false
                 return h.isValid && h.havePiece(pieceIndex)
             }
 
-            override fun onReadRequest(fileByteOffset: Long) {
-                val h = sessionManager.find(hash) ?: return
-                if (!h.isValid) return
-                val targetPiece = ((fileOffset + fileByteOffset.coerceAtLeast(0L)) / pieceLen).toInt()
-                prioritizeWindow(h, targetPiece, firstPiece, lastPiece, pieceLen)
+            override val readers = ReaderOrder()
+            override fun onReadRequest(fileByteOffset: Long, reader: Long): Boolean {
+                if (activeWindow !== window) return false
+                val target = ((fileOffset + fileByteOffset.coerceAtLeast(0L)) / pieceLen).toInt()
+                synchronized(window) {
+                    if (!readers.current(reader)) return hasPiece(target)
+                    val h = sessionManager.find(hash) ?: return true
+                    if (h.isValid) window.prioritize(h, target)
+                }
+                return true
             }
 
             override fun flushDiskCache() {
@@ -308,21 +331,20 @@ class BuiltInTorrentEngine(
         }
 
         val streamUrl = localHttpServer.registerStream(bridge)
-        val prebufferTargetBytes = (settingsRepository.settings.value.prebufferMb.coerceIn(8, 64)) * 1024L * 1024L
-        // For huge 4K BDRemuxes with 16-64 MB pieces, 1 verified opening piece is already plenty to start playback!
-        val minOpeningPieces = if (pieceLen >= 16L * 1024L * 1024L) 1 else 2
-        val prebufferPiecesNeeded = ((prebufferTargetBytes + pieceLen - 1L) / pieceLen)
-            .toInt()
-            .coerceIn(minOpeningPieces, (lastPiece - firstPiece + 1).coerceAtLeast(1))
+        val resume = settingsRepository.history.value.any {
+            it.release.topicId == currentTopicId && it.lastFileIndex == videoFile.index && it.resumePosition() > 0L
+        }
+        val opening = OpeningPlan.create(fileSize, fileOffset, pieceLen, settingsRepository.settings.value.prebufferMb, resume)
 
         startMonitoringProgress(
+            window = window,
             hash = hash,
             videoFile = videoFile,
             streamUrl = streamUrl,
             firstPiece = firstPiece,
             lastPiece = lastPiece,
             pieceLen = pieceLen,
-            prebufferPiecesNeeded = prebufferPiecesNeeded
+            opening = opening
         )
     }
 
@@ -341,113 +363,189 @@ class BuiltInTorrentEngine(
         }
     }
 
-    private fun prioritizeWindow(
-        handle: TorrentHandle,
-        anchorPiece: Int,
-        fileFirstPiece: Int,
-        fileLastPiece: Int,
-        pieceLen: Long
+    // A generation owns one libtorrent handle and one directory. Never punch holes
+    // in verified pieces: libtorrent would still report those bytes as available.
+    private inner class DownloadWindow(
+        val info: TorrentInfo, fileIndex: Int, val first: Int, val last: Int,
+        val length: Long, dir: File, val priorities: Array<Priority>
     ) {
-        if (!handle.isValid) return
-        val clampedAnchor = anchorPiece.coerceIn(fileFirstPiece, fileLastPiece)
+        private val path = info.files().filePath(fileIndex)
+        @Volatile var file = File(dir, path)
+        @Volatile var rotating = false
+        @Volatile var pending: Int? = null
+        private var budget = PieceBudget(cache.remaining() - 8 * MIB, length)
+        private var previous = -1000
 
-        if (abs(clampedAnchor - lastDeadlineAnchorPiece) <= 2 && lastDeadlineAnchorPiece >= 0) {
-            return
-        }
-        if (abs(clampedAnchor - lastDeadlineAnchorPiece) > 8) {
-            runCatching { handle.clearPieceDeadlines() }
-        }
-        lastDeadlineAnchorPiece = clampedAnchor
-
-        // Urgent deadline window (~32 MB) + max buffered horizon (~320 MB) so 77 GB BDRemuxes never overflow 8 GB Mi Box S storage!
-        val urgentPieces = ((32L * 1024L * 1024L) / pieceLen).toInt().coerceIn(2, 48)
-        val horizonPieces = ((320L * 1024L * 1024L) / pieceLen).toInt().coerceIn(urgentPieces + 2, 160)
-
-        val urgentEnd = (clampedAnchor + urgentPieces).coerceAtMost(fileLastPiece)
-        val horizonEnd = (clampedAnchor + horizonPieces).coerceAtMost(fileLastPiece)
-        val tailStart = (fileLastPiece - 1).coerceAtLeast(fileFirstPiece)
-
-        val defaultDeadlineFlags = deadline_flags_t()
-        for (p in clampedAnchor..urgentEnd) {
-            val idxOffset = p - clampedAnchor
-            handle.piecePriority(p, Priority.TOP_PRIORITY)
-            handle.setPieceDeadline(p, 80 + idxOffset * 45, defaultDeadlineFlags)
-        }
-        for (p in (urgentEnd + 1)..horizonEnd) {
-            handle.piecePriority(p, Priority.DEFAULT)
-        }
-        // Cap far-future pieces to IGNORE until playback advances so huge 50-80 GB remuxes don't fill small disks
-        if (horizonEnd + 1 < tailStart) {
-            for (p in (horizonEnd + 1) until tailStart) {
-                handle.piecePriority(p, Priority.IGNORE)
+        @Synchronized fun prioritize(handle: TorrentHandle, requested: Int) {
+            if (rotating || !handle.isValid) return
+            val anchor = requested.coerceIn(first, last)
+            if (!budget.reserve(anchor)) {
+                if (!handle.havePiece(anchor)) pending = anchor
+                return
+            }
+            pending = null
+            if (abs(anchor - previous) <= 2 && handle.havePiece(anchor)) return
+            if (anchor == previous) return
+            if (previous < 0) {
+                val initial = Priority.array(Priority.IGNORE, info.numPieces())
+                initial[anchor] = Priority.TOP_PRIORITY
+                handle.prioritizePieces(initial)
+            } else if (abs(anchor - previous) > 8) {
+                handle.clearPieceDeadlines()
+            }
+            previous = anchor
+            val flags = deadline_flags_t()
+            for (p in maxOf(first, last - 1)..last) {
+                if (budget.reserve(p)) {
+                    handle.piecePriority(p, Priority.TOP_PRIORITY)
+                    handle.setPieceDeadline(p, 300, flags)
+                }
+            }
+            val urgent = (32 * MIB / length).toInt().coerceIn(2, 48)
+            // Tiny pieces still need enough requests to satisfy the configured prebuffer.
+            val opening = (settingsRepository.settings.value.prebufferMb.coerceIn(8, 64) * MIB + length - 1) / length
+            val ahead = (320 * MIB / length).toInt().coerceIn(urgent + 2, maxOf(160, opening.toInt()))
+            for (p in anchor..minOf(last, anchor + ahead)) {
+                if (!budget.reserve(p)) break
+                if (p - anchor <= urgent) {
+                    handle.piecePriority(p, Priority.TOP_PRIORITY)
+                    handle.setPieceDeadline(p, 80 + (p - anchor) * 45, flags)
+                } else if (p < last - 1) {
+                    handle.piecePriority(p, Priority.DEFAULT)
+                }
             }
         }
-        // Boost tail 2 pieces for container seek index / duration metadata
-        for (tail in tailStart..fileLastPiece) {
-            handle.piecePriority(tail, Priority.TOP_PRIORITY)
-            handle.setPieceDeadline(tail, 300, defaultDeadlineFlags)
+
+        suspend fun rotate(old: TorrentHandle, hash: Sha1Hash, anchor: Int): Boolean {
+            val folder = synchronized(sessionLock) {
+                if (activeWindow !== this) return false
+                synchronized(this) {
+                    if (pending != anchor) return true
+                    rotating = true
+                }
+                sessionManager.remove(old)
+                currentSaveDir ?: return false
+            }
+            for (attempt in 1..50) {
+                if (sessionManager.find(hash)?.isValid != true) break
+                delay(100)
+            }
+            if (sessionManager.find(hash)?.isValid == true) return false
+            folder.deleteRecursively()
+            val minimum = maxOf(96 * MIB, length * 5)
+            synchronized(sessionLock) {
+                if (activeWindow !== this) return false
+                cache.prune(minimum, null)
+                if (cache.remaining() < minimum) return false
+                val next = File(rootCacheDir, "stream_${UUID.randomUUID()}")
+                if (!next.mkdirs()) return false
+                currentSaveDir = next
+                file = File(next, path)
+                budget = PieceBudget(cache.remaining() - 8 * MIB, length)
+                previous = -1000
+                sessionManager.download(info, next, null, priorities, null, torrent_flags_t())
+            }
+            for (attempt in 1..50) {
+                val next = sessionManager.find(hash)
+                if (next != null && next.isValid && activeWindow === this) {
+                    injectExtraTrackersAndAnnounce(next)
+                    synchronized(this) {
+                        pending = null
+                        rotating = false
+                        prioritize(next, anchor)
+                    }
+                    return true
+                }
+                delay(100)
+            }
+            return false
         }
     }
 
     private fun startMonitoringProgress(
+        window: DownloadWindow,
         hash: Sha1Hash,
         videoFile: TorrentVideoFile,
         streamUrl: String,
         firstPiece: Int,
         lastPiece: Int,
         pieceLen: Long,
-        prebufferPiecesNeeded: Int
+        opening: OpeningPlan
     ) {
         monitorJob = scope.launch {
             var isReady = false
-            var zeroPeerTicks = 0
-            while (isActive) {
+            var lastAnnounce = android.os.SystemClock.elapsedRealtime()
+            var noPeersSince: Long? = null
+            while (isActive && activeWindow === window) {
                 val h = sessionManager.find(hash)
                 if (h == null || !h.isValid) break
 
+                val pending = window.pending
+                if (pending != null && isReady) {
+                    val rotated = try {
+                        window.rotate(h, hash, pending)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (rotated) continue
+                    if (!isActive || activeWindow !== window) break
+                    _state.value = TorrentSessionState.Error("Не удалось обновить буфер. Проверьте свободное место.")
+                    break
+                }
+                if (cache.full()) {
+                    h.pause()
+                    _state.value = TorrentSessionState.Error("Загрузка остановлена для защиты накопителя. Освободите место или выберите TorrServer.")
+                    break
+                }
                 val status = h.status()
                 var readyOpeningPieces = 0
-                val checkEnd = (firstPiece + prebufferPiecesNeeded - 1).coerceAtMost(lastPiece)
-                for (p in firstPiece..checkEnd) {
-                    if (h.havePiece(p)) readyOpeningPieces++
+                val checkEnd = (firstPiece + opening.pieces - 1).coerceAtMost(lastPiece)
+                if (!isReady) {
+                    for (p in firstPiece..checkEnd) if (h.havePiece(p)) readyOpeningPieces++
                 }
 
                 if (status.numPeers() == 0 && status.numSeeds() == 0) {
-                    zeroPeerTicks++
-                    if (zeroPeerTicks % 10 == 0) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (noPeersSince == null) noPeersSince = now
+                    if (now - lastAnnounce >= 8000L) {
+                        lastAnnounce = now
                         runCatching {
                             h.forceDHTAnnounce()
                             h.forceReannounce()
                         }
                     }
                 } else {
-                    zeroPeerTicks = 0
+                    noPeersSince = null
                 }
 
-                val targetBytes = (prebufferPiecesNeeded.toLong() * pieceLen).coerceAtMost(videoFile.sizeBytes)
-                val verifiedOpeningBytes = readyOpeningPieces.toLong() * pieceLen
-                // Use totalWantedDone() for smooth byte-by-byte progress even while a large 32 MB 4K piece is in flight!
-                val smoothBufferedBytes = maxOf(
-                    verifiedOpeningBytes,
-                    status.totalWantedDone().coerceAtMost((targetBytes * 92L) / 100L)
-                ).coerceAtMost(videoFile.sizeBytes)
+                val targetBytes = opening.bytes
+                if (readyOpeningPieces == opening.pieces) isReady = true
+                // Only count blocks from the opening range. Tail/index downloads do not count.
+                val smoothBufferedBytes = if (isReady) targetBytes else {
+                    val partial = h.getDownloadQueue().sumOf { part ->
+                        val index = part.pieceIndex()
+                        if (index in firstPiece..checkEnd && !h.havePiece(index)) {
+                            pieceLen * part.finished() / part.blocksInPiece().coerceAtLeast(1)
+                        } else 0L
+                    }
+                    (readyOpeningPieces * pieceLen + partial).coerceAtMost(targetBytes * 99 / 100)
+                }
 
                 val liveStats = LiveStreamStats(
                     downloadSpeedBytes = status.downloadPayloadRate().toLong(),
                     uploadSpeedBytes = status.uploadPayloadRate().toLong(),
                     peers = status.numPeers(),
                     seeds = maxOf(status.numSeeds(), status.listSeeds()),
-                    bufferedBytes = if (readyOpeningPieces >= prebufferPiecesNeeded) targetBytes else smoothBufferedBytes,
+                    bufferedBytes = smoothBufferedBytes,
                     targetBufferBytes = targetBytes,
                     fileDownloadedBytes = status.totalWantedDone(),
                     fileTotalBytes = videoFile.sizeBytes,
                     engineName = activeEngineModeBadge,
-                    stalledNoPeersSeconds = (zeroPeerTicks * 750) / 1000
+                    stalledNoPeersSeconds = noPeersSince?.let { ((android.os.SystemClock.elapsedRealtime() - it) / 1000).toInt() } ?: 0
                 )
 
-                if (!isReady && readyOpeningPieces >= prebufferPiecesNeeded) {
-                    isReady = true
-                }
 
                 if (isReady) {
                     _state.value = TorrentSessionState.Ready(
@@ -466,7 +564,7 @@ class BuiltInTorrentEngine(
                     )
                 }
 
-                delay(750)
+                delay(if (isReady) 1000L else 300L)
             }
         }
     }
@@ -547,8 +645,11 @@ class BuiltInTorrentEngine(
     }
 
     fun stopActiveDownload(cleanFiles: Boolean = settingsRepository.settings.value.deleteCacheOnExit) {
-        monitorJob?.cancel()
-        monitorJob = null
+        synchronized(sessionLock) {
+            activeWindow = null
+            monitorJob?.cancel()
+            monitorJob = null
+        }
         localHttpServer.clearStream()
 
         currentInfoHash?.let { hash ->
@@ -570,8 +671,8 @@ class BuiltInTorrentEngine(
     }
 
     fun clearAllCache(): Long {
-        stopActiveDownload(cleanFiles = true)
         val bytesBefore = calculateCacheSizeBytes()
+        stopActiveDownload(cleanFiles = true)
         runCatching {
             rootCacheDir.listFiles()?.forEach { it.deleteRecursively() }
             legacyExternalCacheDir?.deleteRecursively()
@@ -579,36 +680,10 @@ class BuiltInTorrentEngine(
         return bytesBefore
     }
 
-    fun calculateCacheSizeBytes(): Long {
-        return rootCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-    }
+    fun calculateCacheSizeBytes(): Long = cache.size()
 
-    /**
-     * Protects Xiaomi Mi Box S 2nd Gen's 8 GB storage by pruning oldest cache folders
-     * whenever cache exceeds configured maxCacheSizeMb or device free storage drops under 700 MB.
-     */
     private fun enforceStorageBudget() {
-        runCatching {
-            legacyExternalCacheDir?.takeIf { it.exists() }?.deleteRecursively()
-            val maxBytes = settingsRepository.settings.value.maxCacheSizeMb.coerceAtLeast(512) * 1024L * 1024L
-            val children = rootCacheDir.listFiles()
-                ?.filter { it.name != "magnet_meta" }
-                ?.sortedBy { it.lastModified() }
-                .orEmpty()
-
-            var usedBytes = children.sumOf { dir ->
-                dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-            }
-            val freeDeviceBytes = runCatching { StatFs(rootCacheDir.absolutePath).availableBytes }
-                .getOrDefault(Long.MAX_VALUE)
-
-            for (dir in children) {
-                if (usedBytes <= maxBytes && freeDeviceBytes > 750L * 1024L * 1024L) break
-                val dirBytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-                if (dir.deleteRecursively()) {
-                    usedBytes = (usedBytes - dirBytes).coerceAtLeast(0L)
-                }
-            }
-        }
+        legacyExternalCacheDir?.takeIf { it.exists() }?.deleteRecursively()
+        cache.prune(0, currentSaveDir)
     }
 }

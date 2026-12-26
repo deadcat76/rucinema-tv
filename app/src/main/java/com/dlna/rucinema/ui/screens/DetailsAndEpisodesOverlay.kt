@@ -108,11 +108,11 @@ fun TopicDetailOverlay(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaColors.Background)
-            .focusGroup()
             .focusProperties {
                 // Keep D-Pad Up/Down/Left/Right trapped inside this modal overlay (never leak to HomeScreen behind it)
                 exit = { FocusRequester.Cancel }
             }
+            .focusGroup()
     ) {
         // 2026 Immersive Ambient Backdrop Artwork + Aura
         if (!poster.isNullOrBlank()) {
@@ -285,6 +285,7 @@ fun TopicDetailOverlay(
                     } else if (details != null) {
                         val resumeIdx = historyEntry?.lastFileIndex
                         TvActionButton(
+                            compact = true,
                             text = if (historyEntry != null && historyEntry.positionMs > 30_000L) {
                                 "Продолжить просмотр"
                             } else if (effectiveItem.isSeries) {
@@ -299,6 +300,7 @@ fun TopicDetailOverlay(
                         )
 
                         TvActionButton(
+                            compact = true,
                             text = "Внешний плеер",
                             icon = Icons.AutoMirrored.Filled.OpenInNew,
                             onClick = { onPlayExternal(details, if (effectiveItem.isSeries) null else resumeIdx) }
@@ -306,6 +308,7 @@ fun TopicDetailOverlay(
                     }
 
                     TvActionButton(
+                        compact = true,
                         text = if (isFavorite) "В избранном" else "В избранное",
                         icon = if (isFavorite) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                         isSelected = isFavorite,
@@ -314,6 +317,7 @@ fun TopicDetailOverlay(
                     )
 
                     TvActionButton(
+                        compact = true,
                         text = "Назад",
                         icon = Icons.AutoMirrored.Filled.ArrowBack,
                         onClick = onClose
@@ -456,6 +460,7 @@ fun TopicDetailOverlay(
 fun TorrentLoadingAndEpisodesOverlay(
     sessionState: TorrentSessionState,
     lastWatchedFileIndex: Int?,
+    episodeProgress: Map<Int, Long>,
     onSelectFile: (TorrentVideoFile) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -531,6 +536,9 @@ fun TorrentLoadingAndEpisodesOverlay(
                         itemsIndexed(sessionState.files, key = { _, item -> item.index }) { idx, vf ->
                             val isLastWatched = lastWatchedFileIndex == vf.index
                             val label = buildString {
+                                episodeProgress[vf.index]?.let { ms ->
+                                    append("%d:%02d  •  ".format(ms / 60000, ms / 1000 % 60))
+                                }
                                 if (vf.episodeLabel != null) {
                                     append(vf.episodeLabel).append("  •  ")
                                 }
@@ -572,7 +580,7 @@ fun TorrentLoadingAndEpisodesOverlay(
                     )
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = "Буфер: ${sessionState.stats.bufferPercent}%   •   ⚡ ${sessionState.stats.speedFormatted}   •   Пиры: ${sessionState.stats.peers} (Сиды: ${sessionState.stats.seeds})",
+                        text = "${sessionState.stats.bufferPercent}%  •  ${"%.1f".format(sessionState.stats.bufferedBytes / 1048576.0)} из ${"%.1f".format(sessionState.stats.targetBufferBytes / 1048576.0)} МБ   •   ⚡ ${sessionState.stats.speedFormatted}   •   Пиры: ${sessionState.stats.peers} (Сиды: ${sessionState.stats.seeds})",
                         color = CinemaColors.IceBlue,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
@@ -581,7 +589,7 @@ fun TorrentLoadingAndEpisodesOverlay(
                     if (sessionState.stats.stalledNoPeersSeconds >= 8 && sessionState.stats.peers == 0) {
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            text = "⚠ 0 пиров более ${sessionState.stats.stalledNoPeersSeconds} сек: ваш текущий VPN-сервер блокирует BitTorrent/P2P-трафик (трекеры сбрасывают соединение).\nРешение: в вашем VPN на ПК/приставке добавьте эмулятор (или приложение) в исключения VPN, либо выключите общий TUN-режим VPN и укажите локальный порт прокси VPN во вкладке «Сеть и прокси» (из эмулятора к ПК — 10.0.2.2).",
+                            text = "Пока нет подключённых пиров. Проверьте сеть или выберите другую раздачу.",
                             color = CinemaColors.Gold,
                             fontSize = 12.sp,
                             lineHeight = 17.sp

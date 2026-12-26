@@ -36,8 +36,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -106,7 +107,7 @@ fun TvActionButton(
 
     Surface(
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
             .border(
                 width = if (isFocused) 2.dp else 1.dp,
@@ -165,6 +166,7 @@ fun TvActionButton(
 @Composable
 fun GlassDockTab(
     title: String,
+    modifier: Modifier = Modifier,
     icon: ImageVector,
     isSelected: Boolean,
     onClick: () -> Unit
@@ -196,8 +198,8 @@ fun GlassDockTab(
     )
 
     Row(
-        modifier = Modifier
-            .scale(scale)
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(50))
             .background(bg)
             .clickable(
@@ -370,22 +372,25 @@ fun CinemaBadge(
 @Composable
 fun TvPosterCard(
     item: ReleaseItem,
-    onFocused: (ReleaseItem) -> Unit,
+    onFocused: (ReleaseItem) -> Unit = {},
     onRequestPrefetch: (ReleaseItem) -> Unit,
     onClick: (ReleaseItem) -> Unit,
     width: Dp = 154.dp,
     height: Dp = 228.dp,
+    shelfPadding: Dp = 0.dp,
     subtitleOverride: String? = null
 ) {
+    val (origin, rememberOrigin) = rememberDetailsOrigin()
     val interactionSource = remember { MutableInteractionSource() }
     val isFocused by interactionSource.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = if (isFocused) 1.065f else 1.0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        animationSpec = androidx.compose.animation.core.tween(125),
         label = "cardScale"
     )
 
     LaunchedEffect(item.topicId) {
+        kotlinx.coroutines.delay(110)
         onRequestPrefetch(item)
     }
 
@@ -400,13 +405,15 @@ fun TvPosterCard(
 
     Column(
         modifier = Modifier
-            .width(width)
-            .scale(scale)
+            .width(width + shelfPadding * 2)
+            .focusRequester(origin)
+            .graphicsLayer { scaleX = scale; scaleY = scale }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
-                onClick = { onClick(item) }
+                onClick = { rememberOrigin(); onClick(item) }
             )
+            .padding(horizontal = shelfPadding)
     ) {
         Box(
             modifier = Modifier

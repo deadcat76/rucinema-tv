@@ -275,12 +275,14 @@ class NetworkManager(
         return builder.build()
     }
 
-    suspend fun getHtml(url: String, referer: String? = null): String = withContext(Dispatchers.IO) {
+    suspend fun getHtml(url: String, referer: String? = null, timeoutMs: Long? = null): String = withContext(Dispatchers.IO) {
         val reqBuilder = Request.Builder().url(url)
         if (!referer.isNullOrBlank()) {
             reqBuilder.header("Referer", referer)
         }
-        getClient().newCall(reqBuilder.build()).execute().use { response ->
+        val call = getClient().newCall(reqBuilder.build())
+        if (timeoutMs != null) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { response ->
             val bytes = response.body?.bytes() ?: ByteArray(0)
             val contentType = response.header("Content-Type").orEmpty()
             val charset = when {

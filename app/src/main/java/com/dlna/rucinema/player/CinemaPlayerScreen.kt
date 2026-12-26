@@ -122,6 +122,8 @@ fun CinemaPlayerScreen(
     val context = LocalContext.current
     val rootFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
+    val sheetButtons = remember { PlayerSideSheet.values().associateWith { FocusRequester() } }
+    var returnFocus by remember { mutableStateOf(playPauseFocusRequester) }
     val timelineFocusRequester = remember { FocusRequester() }
     val sideSheetFocusRequester = remember { FocusRequester() }
     val errorFocusRequester = remember { FocusRequester() }
@@ -135,7 +137,7 @@ fun CinemaPlayerScreen(
     var playerError by remember { mutableStateOf<String?>(null) }
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
-    var hasAppliedInitialSeek by remember(streamUrl) { mutableStateOf(false) }
+    var bufferedMs by remember { mutableLongStateOf(0L) }
 
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var audioTracks by remember { mutableStateOf<List<SelectableTrack>>(emptyList()) }
@@ -158,7 +160,7 @@ fun CinemaPlayerScreen(
             .setEnableDecoderFallback(true)
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 45_000, 2_500, 5_000)
+            .setBufferDurationsMs(20_000, 50_000, 2_000, 7_000)
             .build()
 
         ExoPlayer.Builder(context, renderersFactory)
@@ -234,12 +236,11 @@ fun CinemaPlayerScreen(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                    if (!hasAppliedInitialSeek && initialPositionMs > 10_000L) {
-                        val safeSeek = if (durationMs > 0L && initialPositionMs > durationMs - 15_000L) 0L else initialPositionMs
-                        if (safeSeek > 0L) exoPlayer.seekTo(safeSeek)
-                        hasAppliedInitialSeek = true
-                    }
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                if (com.dlna.rucinema.BuildConfig.DEBUG) android.util.Log.i("RuCinemaPlayer", "First video frame")
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -256,7 +257,7 @@ fun CinemaPlayerScreen(
         onDispose {
             val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val finalDur = exoPlayer.duration.coerceAtLeast(0L)
-            if (finalPos > 5_000L) onSaveProgress(finalPos, finalDur)
+            if (finalPos > 5_000L && finalDur > 0) onSaveProgress(finalPos, finalDur)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
@@ -265,7 +266,7 @@ fun CinemaPlayerScreen(
     LaunchedEffect(streamUrl) {
         playerError = null
         isBuffering = true
-        exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
+        exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl), initialPositionMs)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         showOsd = true
@@ -276,10 +277,11 @@ fun CinemaPlayerScreen(
         var ticks = 0
         while (true) {
             positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
             val dur = exoPlayer.duration
             if (dur > 0L) durationMs = dur
             ticks++
-            if (ticks % 10 == 0 && positionMs > 10_000L) {
+            if (ticks % 10 == 0 && positionMs > 10_000L && durationMs > 0) {
                 onSaveProgress(positionMs, durationMs)
             }
             delay(1000)
@@ -290,7 +292,6 @@ fun CinemaPlayerScreen(
         if (showOsd && isPlaying && !isBuffering && activeSheet == PlayerSideSheet.NONE && playerError == null) {
             delay(5500)
             showOsd = false
-            runCatching { rootFocusRequester.requestFocus() }
         }
     }
 
@@ -299,8 +300,10 @@ fun CinemaPlayerScreen(
         when {
             playerError != null -> runCatching { errorFocusRequester.requestFocus() }
             activeSheet != PlayerSideSheet.NONE -> runCatching { sideSheetFocusRequester.requestFocus() }
-            showOsd -> runCatching { playPauseFocusRequester.requestFocus() }
-            else -> runCatching { rootFocusRequester.requestFocus() }
+            !showOsd -> {
+                returnFocus = playPauseFocusRequester
+                rootFocusRequester.requestFocus()
+            }
         }
     }
 
@@ -309,7 +312,6 @@ fun CinemaPlayerScreen(
             activeSheet != PlayerSideSheet.NONE -> activeSheet = PlayerSideSheet.NONE
             showOsd && playerError == null -> {
                 showOsd = false
-                runCatching { rootFocusRequester.requestFocus() }
             }
             else -> {
                 onSaveProgress(exoPlayer.currentPosition.coerceAtLeast(0L), exoPlayer.duration.coerceAtLeast(0L))
@@ -323,6 +325,7 @@ fun CinemaPlayerScreen(
             .coerceAtLeast(0L)
             .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
         exoPlayer.seekTo(target)
+        bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
         positionMs = target
         showOsd = true
         osdInteractionTick++
@@ -341,8 +344,6 @@ fun CinemaPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .focusRequester(rootFocusRequester)
-            .focusable(enabled = !showOsd && activeSheet == PlayerSideSheet.NONE && playerError == null)
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                 osdInteractionTick++
@@ -393,6 +394,15 @@ fun CinemaPlayerScreen(
                 }
             }
     ) {
+        // Keep the focus tree stable while the controls fade out. Adding a focus
+        // target to their parent during the transition breaks Compose focus traversal.
+        Spacer(
+            Modifier
+                .fillMaxSize()
+                .focusRequester(rootFocusRequester)
+                .focusProperties { canFocus = !showOsd && activeSheet == PlayerSideSheet.NONE && playerError == null }
+                .focusable()
+        )
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -430,7 +440,7 @@ fun CinemaPlayerScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(
-                    text = "Буферизация • ${liveStats.speedFormatted} (пиры: ${liveStats.peers})",
+                    text = "Буферизация • ${bufferedMs / 1000} с • ${liveStats.speedFormatted} • Пиры ${liveStats.peers}",
                     color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
@@ -443,8 +453,8 @@ fun CinemaPlayerScreen(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .width(560.dp)
-                    .focusGroup()
-                    .focusProperties { exit = { FocusRequester.Cancel } },
+                    .focusProperties { exit = { FocusRequester.Cancel } }
+                    .focusGroup(),
                 title = "Требуется внешний видеодекодер",
                 accentColor = CinemaColors.Crimson
             ) {
@@ -470,9 +480,10 @@ fun CinemaPlayerScreen(
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
-            LaunchedEffect(Unit) {
-                if (activeSheet == PlayerSideSheet.NONE && playerError == null) {
-                    runCatching { playPauseFocusRequester.requestFocus() }
+            // Request focus only once the animated controls are mounted.
+            LaunchedEffect(showOsd, activeSheet, playerError) {
+                if (showOsd && activeSheet == PlayerSideSheet.NONE && playerError == null) {
+                    returnFocus.requestFocus()
                 }
             }
             Box(
@@ -503,7 +514,7 @@ fun CinemaPlayerScreen(
                         )
                         val epSub = activeFile.episodeLabel ?: activeFile.name
                         Text(
-                            text = "$epSub  •  ${activeFile.formattedSize}",
+                            text = "Запас ${bufferedMs / 1000} с  •  ${activeFile.formattedSize}  •  $epSub",
                             color = CinemaColors.TextSecondary,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -568,7 +579,6 @@ fun CinemaPlayerScreen(
                             )
                             .focusRequester(timelineFocusRequester)
                             .focusProperties { down = playPauseFocusRequester }
-                            .focusable(interactionSource = timelineInteraction)
                             .onPreviewKeyEvent { ev ->
                                 if (ev.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                                 when (ev.nativeKeyEvent.keyCode) {
@@ -589,6 +599,7 @@ fun CinemaPlayerScreen(
                                     else -> false
                                 }
                             }
+                            .focusable(interactionSource = timelineInteraction)
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -664,29 +675,35 @@ fun CinemaPlayerScreen(
                             TvActionButton(
                                 text = "Аудио (${audioTracks.size})",
                                 icon = Icons.Default.Audiotrack,
+                                modifier = Modifier.focusRequester(sheetButtons.getValue(PlayerSideSheet.AUDIO)),
                                 isSelected = activeSheet == PlayerSideSheet.AUDIO,
                                 compact = true,
                                 onClick = {
-                                    activeSheet = if (activeSheet == PlayerSideSheet.AUDIO) PlayerSideSheet.NONE else PlayerSideSheet.AUDIO
+                                    returnFocus = sheetButtons.getValue(PlayerSideSheet.AUDIO)
+                                    activeSheet = PlayerSideSheet.AUDIO
                                 }
                             )
                             TvActionButton(
                                 text = "Субтитры",
                                 icon = Icons.Default.Subtitles,
+                                modifier = Modifier.focusRequester(sheetButtons.getValue(PlayerSideSheet.SUBTITLES)),
                                 isSelected = activeSheet == PlayerSideSheet.SUBTITLES,
                                 compact = true,
                                 onClick = {
-                                    activeSheet = if (activeSheet == PlayerSideSheet.SUBTITLES) PlayerSideSheet.NONE else PlayerSideSheet.SUBTITLES
+                                    returnFocus = sheetButtons.getValue(PlayerSideSheet.SUBTITLES)
+                                    activeSheet = PlayerSideSheet.SUBTITLES
                                 }
                             )
                             if (allFiles.size > 1) {
                                 TvActionButton(
                                     text = "Серии (${allFiles.size})",
                                     icon = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                    modifier = Modifier.focusRequester(sheetButtons.getValue(PlayerSideSheet.EPISODES)),
                                     isSelected = activeSheet == PlayerSideSheet.EPISODES,
                                     compact = true,
                                     onClick = {
-                                        activeSheet = if (activeSheet == PlayerSideSheet.EPISODES) PlayerSideSheet.NONE else PlayerSideSheet.EPISODES
+                                        returnFocus = sheetButtons.getValue(PlayerSideSheet.EPISODES)
+                                        activeSheet = PlayerSideSheet.EPISODES
                                     }
                                 )
                             }
@@ -741,8 +758,8 @@ fun CinemaPlayerScreen(
                     .clip(RoundedCornerShape(24.dp))
                     .background(CinemaColors.Surface.copy(alpha = 0.96f))
                     .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(24.dp))
-                    .focusGroup()
                     .focusProperties { exit = { FocusRequester.Cancel } }
+                    .focusGroup()
                     .padding(22.dp)
             ) {
                 Column(Modifier.fillMaxSize()) {
