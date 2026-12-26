@@ -2,6 +2,7 @@ package com.dlna.rucinema.player
 
 import android.app.Activity
 import android.view.KeyEvent
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -10,7 +11,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
@@ -52,9 +57,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -98,6 +105,7 @@ private enum class PlayerSideSheet {
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun CinemaPlayerScreen(
     movieTitle: String,
@@ -113,6 +121,10 @@ fun CinemaPlayerScreen(
 ) {
     val context = LocalContext.current
     val rootFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val timelineFocusRequester = remember { FocusRequester() }
+    val sideSheetFocusRequester = remember { FocusRequester() }
+    val errorFocusRequester = remember { FocusRequester() }
 
     var showOsd by remember { mutableStateOf(true) }
     var osdInteractionTick by remember { mutableIntStateOf(0) }
@@ -274,16 +286,22 @@ fun CinemaPlayerScreen(
         }
     }
 
-    LaunchedEffect(showOsd, osdInteractionTick, isPlaying, activeSheet, playerError) {
-        if (showOsd && isPlaying && activeSheet == PlayerSideSheet.NONE && playerError == null) {
+    LaunchedEffect(showOsd, osdInteractionTick, isPlaying, isBuffering, activeSheet, playerError) {
+        if (showOsd && isPlaying && !isBuffering && activeSheet == PlayerSideSheet.NONE && playerError == null) {
             delay(5500)
             showOsd = false
             runCatching { rootFocusRequester.requestFocus() }
         }
     }
 
-    LaunchedEffect(Unit) {
-        runCatching { rootFocusRequester.requestFocus() }
+    // Route D-Pad focus to the active interactive surface whenever HUD/sheet/error state changes
+    LaunchedEffect(showOsd, activeSheet, playerError) {
+        when {
+            playerError != null -> runCatching { errorFocusRequester.requestFocus() }
+            activeSheet != PlayerSideSheet.NONE -> runCatching { sideSheetFocusRequester.requestFocus() }
+            showOsd -> runCatching { playPauseFocusRequester.requestFocus() }
+            else -> runCatching { rootFocusRequester.requestFocus() }
+        }
     }
 
     BackHandler {
@@ -324,7 +342,7 @@ fun CinemaPlayerScreen(
             .fillMaxSize()
             .background(Color.Black)
             .focusRequester(rootFocusRequester)
-            .focusable()
+            .focusable(enabled = !showOsd && activeSheet == PlayerSideSheet.NONE && playerError == null)
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
                 osdInteractionTick++
@@ -381,6 +399,10 @@ fun CinemaPlayerScreen(
                     useController = false
                     player = exoPlayer
                     keepScreenOn = true
+                    // Prevent Android PlayerView from stealing TV D-Pad focus from Compose HUD controls
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                     this.resizeMode = resizeMode
                 }
             },
@@ -420,7 +442,9 @@ fun CinemaPlayerScreen(
             BentoCard(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .width(560.dp),
+                    .width(560.dp)
+                    .focusGroup()
+                    .focusProperties { exit = { FocusRequester.Cancel } },
                 title = "Требуется внешний видеодекодер",
                 accentColor = CinemaColors.Crimson
             ) {
@@ -431,6 +455,7 @@ fun CinemaPlayerScreen(
                         text = "Открыть в Vimu / VLC",
                         icon = Icons.AutoMirrored.Filled.OpenInNew,
                         isPrimary = true,
+                        modifier = Modifier.focusRequester(errorFocusRequester),
                         onClick = { onOpenInExternalPlayer(positionMs) }
                     )
                     TvActionButton(text = "Выйти", onClick = onExitPlayer)
@@ -445,6 +470,11 @@ fun CinemaPlayerScreen(
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
         ) {
+            LaunchedEffect(Unit) {
+                if (activeSheet == PlayerSideSheet.NONE && playerError == null) {
+                    runCatching { playPauseFocusRequester.requestFocus() }
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -508,7 +538,7 @@ fun CinemaPlayerScreen(
                     }
                 }
 
-                // Floating Bottom Glass Transport Deck
+                // Floating Bottom Glass Transport Deck (focusable timeline scrubber + D-Pad button bar)
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -523,9 +553,43 @@ fun CinemaPlayerScreen(
                     } else {
                         0f
                     }
+                    val timelineInteraction = remember { MutableInteractionSource() }
+                    val timelineFocused by timelineInteraction.collectIsFocusedAsState()
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (timelineFocused) Color.White.copy(alpha = 0.14f) else Color.Transparent)
+                            .border(
+                                width = if (timelineFocused) 1.5.dp else 0.dp,
+                                color = if (timelineFocused) Color.White else Color.Transparent,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .focusRequester(timelineFocusRequester)
+                            .focusProperties { down = playPauseFocusRequester }
+                            .focusable(interactionSource = timelineInteraction)
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                                when (ev.nativeKeyEvent.keyCode) {
+                                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                        seekRelative(-30_000L)
+                                        true
+                                    }
+                                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                        seekRelative(+30_000L)
+                                        true
+                                    }
+                                    KeyEvent.KEYCODE_DPAD_CENTER,
+                                    KeyEvent.KEYCODE_ENTER -> {
+                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                        osdInteractionTick++
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -539,22 +603,24 @@ fun CinemaPlayerScreen(
                             progress = { progressFraction },
                             modifier = Modifier
                                 .weight(1f)
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = CinemaColors.CrimsonBright,
+                                .height(if (timelineFocused) 8.dp else 6.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = if (timelineFocused) Color.White else CinemaColors.CrimsonBright,
                             trackColor = Color.White.copy(alpha = 0.22f)
                         )
                         Text(
-                            text = formatDuration(durationMs),
-                            color = CinemaColors.TextSecondary,
+                            text = if (timelineFocused) "◀ -30с / +30с ▶  ${formatDuration(durationMs)}" else formatDuration(durationMs),
+                            color = if (timelineFocused) Color.White else CinemaColors.TextSecondary,
                             fontSize = 12.5.sp
                         )
                     }
 
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusProperties { up = timelineFocusRequester },
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -564,6 +630,7 @@ fun CinemaPlayerScreen(
                                 icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 isPrimary = true,
                                 compact = true,
+                                modifier = Modifier.focusRequester(playPauseFocusRequester),
                                 onClick = {
                                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                                 }
@@ -663,7 +730,7 @@ fun CinemaPlayerScreen(
             }
         }
 
-        // Floating Glass Side Drawer for Audio / Subtitles / Episodes
+        // Floating Glass Side Drawer for Audio / Subtitles / Episodes (traps D-Pad focus cleanly while open)
         if (activeSheet != PlayerSideSheet.NONE) {
             Box(
                 modifier = Modifier
@@ -674,6 +741,8 @@ fun CinemaPlayerScreen(
                     .clip(RoundedCornerShape(24.dp))
                     .background(CinemaColors.Surface.copy(alpha = 0.96f))
                     .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(24.dp))
+                    .focusGroup()
+                    .focusProperties { exit = { FocusRequester.Cancel } }
                     .padding(22.dp)
             ) {
                 Column(Modifier.fillMaxSize()) {
@@ -696,6 +765,13 @@ fun CinemaPlayerScreen(
                         TvActionButton(
                             text = "Закрыть",
                             compact = true,
+                            modifier = Modifier.then(
+                                if (activeSheet == PlayerSideSheet.AUDIO && audioTracks.isEmpty()) {
+                                    Modifier.focusRequester(sideSheetFocusRequester)
+                                } else {
+                                    Modifier
+                                }
+                            ),
                             onClick = { activeSheet = PlayerSideSheet.NONE }
                         )
                     }
@@ -711,7 +787,7 @@ fun CinemaPlayerScreen(
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                     contentPadding = PaddingValues(bottom = 12.dp)
                                 ) {
-                                    items(audioTracks) { track ->
+                                    itemsIndexed(audioTracks) { idx, track ->
                                         TvActionButton(
                                             text = track.label,
                                             isSelected = track.isSelected,
@@ -723,7 +799,9 @@ fun CinemaPlayerScreen(
                                                     .build()
                                                 activeSheet = PlayerSideSheet.NONE
                                             },
-                                            modifier = Modifier.fillMaxWidth()
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .then(if (idx == 0) Modifier.focusRequester(sideSheetFocusRequester) else Modifier)
                                         )
                                     }
                                 }
@@ -748,7 +826,9 @@ fun CinemaPlayerScreen(
                                             subtitlesDisabled = true
                                             activeSheet = PlayerSideSheet.NONE
                                         },
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(sideSheetFocusRequester)
                                     )
                                 }
                                 items(subtitleTracks) { sub ->
@@ -775,7 +855,7 @@ fun CinemaPlayerScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 contentPadding = PaddingValues(bottom = 12.dp)
                             ) {
-                                items(allFiles, key = { it.index }) { vf ->
+                                itemsIndexed(allFiles, key = { _, vf -> vf.index }) { idx, vf ->
                                     val title = (vf.episodeLabel ?: vf.name) + " (${vf.formattedSize})"
                                     TvActionButton(
                                         text = title,
@@ -787,7 +867,9 @@ fun CinemaPlayerScreen(
                                                 onSwitchEpisode(vf)
                                             }
                                         },
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(if (idx == 0) Modifier.focusRequester(sideSheetFocusRequester) else Modifier)
                                     )
                                 }
                             }
