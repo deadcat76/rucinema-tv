@@ -36,7 +36,7 @@ try {
     }
     $sdk = Join-Path $env:ANDROID_HOME 'build-tools/34.0.0'
     $wrapper = if ($IsWindows) { '.\gradlew.bat' } else { './gradlew' }
-    Invoke-VerifiedCommand $wrapper @('clean','testDebugUnitTest','lintDebug','assembleRelease')
+    Invoke-VerifiedCommand $wrapper @('--no-daemon','clean','testDebugUnitTest','lintDebug','assembleRelease')
     $apk = 'app/build/outputs/apk/release/app-release.apk'
     $cert = Invoke-VerifiedCommand "$sdk/apksigner$(if ($IsWindows) {'.bat'})" @('verify','--print-certs',$apk)
     $pin = '92bb8481469106e63b0064fa056657410d51b120b1ba75ffdf4d3f6438b9c8e5'
