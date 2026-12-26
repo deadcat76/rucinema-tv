@@ -1,5 +1,6 @@
 package com.dlna.rucinema.data.parser
 
+import com.dlna.rucinema.data.CollectionCurator
 import com.dlna.rucinema.data.model.CinemaCollection
 import com.dlna.rucinema.data.model.ContentType
 import com.dlna.rucinema.data.model.ForumCategory
@@ -24,11 +25,16 @@ object RuTrackerHtmlParser {
      * Curated RuTracker HD & 4K UHD (.mkv H.264/HEVC) subforum IDs — intentionally avoids legacy SD/XviD AVI boards
      * so Xiaomi Mi Box S and Android TV hardware decoders play crisp HD/4K streams without XviD packed B-frame artifacts.
      */
-    val defaultCollections: List<CinemaCollection> = listOf(
+    val defaultCollections: List<CinemaCollection>
+        get() = defaultCollections()
+
+    fun defaultCollections(
+        referenceYear: Int = CollectionCurator.resolveReferenceYear()
+    ): List<CinemaCollection> = listOf(
         CinemaCollection(
-            id = "hot_new_movies",
+            id = CollectionCurator.HOT_NEW_MOVIES_ID,
             title = "Горячие новинки кино HD",
-            subtitle = "Свежие фильмы 2024–2026 в 1080p и 4K (.mkv) по числу сидов",
+            subtitle = CollectionCurator.hotNewMoviesSubtitle(referenceYear),
             badge = "НОВИНКИ HD",
             contentType = ContentType.MOVIES,
             forumIds = listOf("313", "1457", "312", "1940")
@@ -155,8 +161,12 @@ object RuTrackerHtmlParser {
     /**
      * Dynamically enriches default collections with live forum IDs discovered on index.php.
      */
-    fun buildCollectionsFromIndex(categories: List<ForumCategory>): List<CinemaCollection> {
-        if (categories.isEmpty()) return defaultCollections
+    fun buildCollectionsFromIndex(
+        categories: List<ForumCategory>,
+        referenceYear: Int = CollectionCurator.resolveReferenceYear()
+    ): List<CinemaCollection> {
+        val defaults = defaultCollections(referenceYear)
+        if (categories.isEmpty()) return defaults
 
         val relevantCategories = categories.filter { cat ->
             val t = cat.title.lowercase()
@@ -164,7 +174,7 @@ object RuTrackerHtmlParser {
                 t.contains("мульт") || t.contains("аниме") || t.contains("документал")
         }
         val allSections = (relevantCategories.ifEmpty { categories }).flatMap { it.sections }
-        if (allSections.isEmpty()) return defaultCollections
+        if (allSections.isEmpty()) return defaults
 
         fun matchIds(predicate: (ForumSection) -> Boolean): List<String> =
             allSections.filter(predicate).map { it.forumId }
@@ -230,9 +240,9 @@ object RuTrackerHtmlParser {
             (t.contains("документал") || c.contains("документал")) && isHdOrUhdTitle(t)
         }
 
-        return defaultCollections.map { col ->
+        return defaults.map { col ->
             val discovered = when (col.id) {
-                "hot_new_movies" -> liveNewMovies
+                CollectionCurator.HOT_NEW_MOVIES_ID -> liveNewMovies
                 "uhd_4k_cinema" -> liveUhd
                 "foreign_hd_movies" -> liveForeignMovies
                 "russian_movies" -> liveRussianMovies
