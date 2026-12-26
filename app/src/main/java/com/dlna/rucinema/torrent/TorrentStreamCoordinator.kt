@@ -28,6 +28,8 @@ class TorrentStreamCoordinator(
     private val _state = MutableStateFlow<TorrentSessionState>(TorrentSessionState.Idle)
     val state: StateFlow<TorrentSessionState> = _state.asStateFlow()
 
+    private val launchLock = Any()
+    private var activeLaunchJob: Job? = null
     private var torrServerMonitorJob: Job? = null
     private var activeTorrServerHash: String? = null
     private var activeTorrServerFiles: List<TorrentVideoFile> = emptyList()
@@ -64,35 +66,43 @@ class TorrentStreamCoordinator(
         activeTitle = title
         val mode = settingsRepository.settings.value.streamEngineMode
 
-        scope.launch {
-            if (mode == StreamEngineMode.TORRSERVER) {
-                startViaTorrServer(
-                    title = title,
-                    link = magnetUri ?: torrentDownloadUrl.orEmpty(),
-                    posterUrl = posterUrl,
-                    preferredFileIndex = preferredFileIndex
-                )
-            } else {
-                builtInEngine.startTorrentSession(
-                    topicId = topicId,
-                    title = title,
-                    magnetUri = magnetUri,
-                    torrentDownloadUrl = torrentDownloadUrl,
-                    refererUrl = refererUrl,
-                    preferredFileIndex = preferredFileIndex
-                )
+        synchronized(launchLock) {
+            activeLaunchJob?.cancel()
+            torrServerMonitorJob?.cancel()
+            torrServerMonitorJob = null
+            activeLaunchJob = scope.launch {
+                if (mode == StreamEngineMode.TORRSERVER) {
+                    startViaTorrServer(
+                        title = title,
+                        link = magnetUri ?: torrentDownloadUrl.orEmpty(),
+                        posterUrl = posterUrl,
+                        preferredFileIndex = preferredFileIndex
+                    )
+                } else {
+                    builtInEngine.startTorrentSession(
+                        topicId = topicId,
+                        title = title,
+                        magnetUri = magnetUri,
+                        torrentDownloadUrl = torrentDownloadUrl,
+                        refererUrl = refererUrl,
+                        preferredFileIndex = preferredFileIndex
+                    )
+                }
             }
         }
     }
 
     fun selectEpisodeOrFile(file: TorrentVideoFile) {
         val mode = settingsRepository.settings.value.streamEngineMode
-        scope.launch {
-            if (mode == StreamEngineMode.TORRSERVER) {
-                val hash = activeTorrServerHash ?: return@launch
-                launchTorrServerFile(hash, file)
-            } else {
-                builtInEngine.selectFileAndStream(file)
+        synchronized(launchLock) {
+            activeLaunchJob?.cancel()
+            activeLaunchJob = scope.launch {
+                if (mode == StreamEngineMode.TORRSERVER) {
+                    val hash = activeTorrServerHash ?: return@launch
+                    launchTorrServerFile(hash, file)
+                } else {
+                    builtInEngine.selectFileAndStream(file)
+                }
             }
         }
     }
@@ -160,8 +170,12 @@ class TorrentStreamCoordinator(
     }
 
     fun stopSession() {
-        torrServerMonitorJob?.cancel()
-        torrServerMonitorJob = null
+        synchronized(launchLock) {
+            activeLaunchJob?.cancel()
+            activeLaunchJob = null
+            torrServerMonitorJob?.cancel()
+            torrServerMonitorJob = null
+        }
         activeTorrServerHash?.let { hash ->
             scope.launch { torrServerClient.dropTorrent(hash) }
         }
