@@ -139,12 +139,25 @@ class RuTrackerRepository(
 
         val merged = fetchedLists.flatten()
             .distinctBy { it.topicId }
-            .sortedByDescending { it.seeders }
+            .sortedWith(
+                compareByDescending<ReleaseItem> { !isLegacyAviOrSdRelease(it) }
+                    .thenByDescending { it.seeders }
+            )
             .take(36)
             .map { applyCachedMeta(it) }
 
         merged.forEach { indexedGuestReleases[it.topicId] = it }
         merged
+    }
+
+    private fun isLegacyAviOrSdRelease(item: ReleaseItem): Boolean {
+        val t = item.rawTitle.uppercase()
+        if (t.contains("1080P") || t.contains("2160P") || t.contains("720P") || t.contains("4K") || t.contains("UHD")) {
+            return false
+        }
+        return t.contains("XVID") || t.contains("DIVX") || t.contains("DVDRIP") ||
+            t.contains("DVD5") || t.contains("DVD9") ||
+            (t.contains("WEB-DLRIP") && !t.contains("AVC") && !t.contains("HEVC") && !t.contains("H.264") && !t.contains("H.265"))
     }
 
     /**
@@ -167,10 +180,20 @@ class RuTrackerRepository(
             return parsed.topics
         }
 
-        // Container board on index.php -> follow first 2 child subforums
+        // Container board on index.php -> prioritize newest/HD child subforums (e.g. 2021-2026 before 1990s)
         if (parsed.childForums.isNotEmpty()) {
+            val prioritizedChildren = parsed.childForums.sortedByDescending { child ->
+                val t = child.title.lowercase()
+                when {
+                    t.contains("2026") || t.contains("2025") || t.contains("новинк") -> 100
+                    t.contains("2024") || t.contains("2023") || t.contains("2022") || t.contains("2021") -> 90
+                    t.contains("2020") || t.contains("2016") -> 70
+                    t.contains("hd") -> 50
+                    else -> 10
+                }
+            }
             return coroutineScope {
-                parsed.childForums.take(2).map { child ->
+                prioritizedChildren.take(2).map { child ->
                     async(Dispatchers.IO) {
                         runCatching {
                             val childHtml = networkManager.getHtml(

@@ -167,7 +167,10 @@ private class TorrentPieceInputStream(
         if (!file.exists() || file.length() < requiredLength) {
             bridge.flushDiskCache()
             var retries = 0
-            while ((!file.exists() || file.length() < requiredLength) && !closed && retries < 25) {
+            while ((!file.exists() || file.length() < requiredLength) && !closed && retries < 100) {
+                if (retries > 0 && retries % 10 == 0) {
+                    bridge.flushDiskCache()
+                }
                 Thread.sleep(50)
                 retries++
             }

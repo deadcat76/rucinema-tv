@@ -21,16 +21,17 @@ object RuTrackerHtmlParser {
     private val imdbRatingRegex = Regex("""IMDb[^0-9]{0,20}(\d\.\d{1,2})""", RegexOption.IGNORE_CASE)
 
     /**
-     * Fallback curated RuTracker cinema & TV subforum IDs merged with live IDs parsed from index.php.
+     * Curated RuTracker HD & 4K UHD (.mkv H.264/HEVC) subforum IDs — intentionally avoids legacy SD/XviD AVI boards
+     * so Xiaomi Mi Box S and Android TV hardware decoders play crisp HD/4K streams without XviD packed B-frame artifacts.
      */
     val defaultCollections: List<CinemaCollection> = listOf(
         CinemaCollection(
             id = "hot_new_movies",
-            title = "Горячие новинки кино",
-            subtitle = "Свежие фильмы и лидеры раздач на RuTracker",
-            badge = "НОВИНКИ",
+            title = "Горячие новинки кино HD",
+            subtitle = "Свежие фильмы 1080p (.mkv) с максимальным числом сидов",
+            badge = "НОВИНКИ HD",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("252", "1950", "2200")
+            forumIds = listOf("313", "312")
         ),
         CinemaCollection(
             id = "uhd_4k_cinema",
@@ -38,55 +39,55 @@ object RuTrackerHtmlParser {
             subtitle = "Максимальное качество 2160p, HDR10 и Dolby Vision для ТВ",
             badge = "4K HDR",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("1457", "2198", "2199", "313")
+            forumIds = listOf("1457", "1940", "271", "718")
         ),
         CinemaCollection(
             id = "foreign_hd_movies",
             title = "Зарубежное кино HD",
-            subtitle = "Голливудские и мировые хиты в высоком разрешении",
+            subtitle = "Мировые хиты и арт-хаус в 1080p / Blu-Ray (.mkv)",
             badge = "КИНО HD",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("2198", "313", "2200", "7")
+            forumIds = listOf("2339", "313", "2198")
         ),
         CinemaCollection(
             id = "russian_movies",
-            title = "Наше кино",
-            subtitle = "Российские фильмы и классика отечественного экрана",
+            title = "Наше кино HD & 4K",
+            subtitle = "Российские фильмы в высоком разрешении (HD / UHD Video)",
             badge = "НАШЕ КИНО",
             contentType = ContentType.MOVIES,
-            forumIds = listOf("22", "941", "1666", "312")
+            forumIds = listOf("312", "1940", "22")
         ),
         CinemaCollection(
             id = "foreign_series",
-            title = "Популярные зарубежные сериалы",
-            subtitle = "Зарубежные сериалы в HD и 4K с выбором серий",
-            badge = "СЕРИАЛЫ",
+            title = "Популярные зарубежные сериалы HD",
+            subtitle = "Новинки и хиты зарубежных сериалов в 1080p / 4K с выбором серий",
+            badge = "СЕРИАЛЫ HD",
             contentType = ContentType.SERIES,
-            forumIds = listOf("2366", "189", "842", "1102")
+            forumIds = listOf("1803", "2366", "1171", "119")
         ),
         CinemaCollection(
             id = "russian_series",
-            title = "Русские сериалы",
-            subtitle = "Отечественные многосерийные фильмы и премьеры",
+            title = "Русские сериалы HD & 4K",
+            subtitle = "Отечественные многосерийные премьеры в HD и UHD",
             badge = "СЕРИАЛЫ РФ",
             contentType = ContentType.SERIES,
-            forumIds = listOf("9", "920")
+            forumIds = listOf("81", "812")
         ),
         CinemaCollection(
             id = "animation_anime",
-            title = "Мультфильмы и Аниме",
-            subtitle = "Полнометражная анимация, мультсериалы и аниме HD",
-            badge = "АНИМАЦИЯ",
+            title = "Мультфильмы и Аниме HD",
+            subtitle = "Полнометражная анимация, онгоинги и аниме в HD (.mkv)",
+            badge = "АНИМАЦИЯ HD",
             contentType = ContentType.ANIMATION,
-            forumIds = listOf("2343", "930", "2365", "208", "1105", "1389")
+            forumIds = listOf("2343", "1106", "1105", "930", "2365")
         ),
         CinemaCollection(
             id = "documentaries",
-            title = "Документальное кино",
-            subtitle = "Наука, природа, космос и история (BBC, NatGeo, Discovery)",
-            badge = "ДОКУМЕНТАЛЬНОЕ",
+            title = "Документальное кино HD",
+            subtitle = "Наука, природа, космос и история в HD (BBC, NatGeo, Discovery)",
+            badge = "ДОК. HD",
             contentType = ContentType.DOCS,
-            forumIds = listOf("46", "314", "1278", "2112")
+            forumIds = listOf("314", "1278", "2112")
         )
     )
 
@@ -168,45 +169,65 @@ object RuTrackerHtmlParser {
         fun matchIds(predicate: (ForumSection) -> Boolean): List<String> =
             allSections.filter(predicate).map { it.forumId }
 
+        fun isHdOnlyTitle(title: String): Boolean {
+            val l = title.lowercase()
+            return (l.contains("hd video") || l.contains("(hd)")) &&
+                !l.contains("uhd") && !l.contains("4k") && !l.contains("dvd")
+        }
+
+        fun isHdOrUhdTitle(title: String): Boolean {
+            val l = title.lowercase()
+            return (l.contains("hd video") || l.contains("uhd video") || l.contains("4k") || l.contains("2160") || l.contains("(hd)")) &&
+                !l.contains("dvd")
+        }
+
         val liveNewMovies = matchIds {
             val t = it.title.lowercase()
-            (t.contains("фильмы 202") || t.contains("новинки") || t.contains("кинопрокат") || t.contains("свежие")) &&
+            (t.contains("зарубежное кино") || t.contains("новинки")) &&
+                isHdOnlyTitle(t) &&
                 !t.contains("сериал")
         }
         val liveUhd = matchIds {
             val t = it.title.lowercase()
-            t.contains("uhd") || t.contains("4k") || t.contains("2160")
+            (t.contains("uhd") || t.contains("4k") || t.contains("2160")) &&
+                !t.contains("сериал") &&
+                !t.contains("uhdtv")
         }
         val liveForeignMovies = matchIds {
             val t = it.title.lowercase()
             val c = it.categoryTitle.lowercase()
-            (t.contains("зарубежное кино") || t.contains("hd кино") || t.contains("фильмы hd")) &&
+            (t.contains("арт-хаус") || t.contains("зарубежное кино")) &&
+                isHdOnlyTitle(t) &&
                 !c.contains("сериал")
         }
         val liveRussianMovies = matchIds {
             val t = it.title.lowercase()
             (t.contains("наше кино") || t.contains("отечественн") || t.contains("российск")) &&
+                isHdOrUhdTitle(t) &&
                 !t.contains("сериал")
         }
         val liveForeignSeries = matchIds {
             val t = it.title.lowercase()
             val c = it.categoryTitle.lowercase()
-            (t.contains("зарубежные сериалы") || (c.contains("сериал") && t.contains("hd"))) &&
+            (t.contains("зарубежные сериалы") || (c.contains("сериал") && t.contains("новинки"))) &&
+                isHdOrUhdTitle(t) &&
                 !t.contains("русские")
         }
         val liveRussianSeries = matchIds {
             val t = it.title.lowercase()
-            t.contains("русские сериалы") || (t.contains("отечественн") && t.contains("сериал"))
+            (t.contains("русские сериалы") || (t.contains("отечественн") && t.contains("сериал"))) &&
+                isHdOrUhdTitle(t)
         }
         val liveAnimation = matchIds {
             val t = it.title.lowercase()
             val c = it.categoryTitle.lowercase()
-            t.contains("мульт") || t.contains("аниме") || c.contains("мульт") || c.contains("аниме")
+            (t.contains("мульт") || t.contains("аниме") || t.contains("онгоинг") || c.contains("мульт") || c.contains("аниме")) &&
+                isHdOrUhdTitle(t)
         }
         val liveDocs = matchIds {
             val t = it.title.lowercase()
             val c = it.categoryTitle.lowercase()
-            t.contains("документал") || c.contains("документал") || t.contains("bbc") || t.contains("national geographic")
+            (t.contains("документал") || c.contains("документал")) && isHdOrUhdTitle(t)
         }
 
         return defaultCollections.map { col ->
@@ -237,15 +258,21 @@ object RuTrackerHtmlParser {
         val doc = Jsoup.parse(html, baseUrl)
         val forumTitle = doc.selectFirst("h1.maintitle a, h1.maintitle")?.text()?.cleanSpaces()
 
-        // Child subforums (in case this forum is a container category board)
+        // Child subforums (in case this forum is a container category board, e.g. f=313 Зарубежное кино HD)
         val childForums = mutableListOf<ForumSection>()
-        val childAnchors = doc.select("table.forumline h4.forumlink a[href*='viewforum.php'], table.forumline span.sf_title a[href*='viewforum.php'], #forums_wrap a[href*='viewforum.php?f=']")
+        val childAnchors = doc.select(
+            "table.forumline a.forumlink[href*='viewforum.php'], " +
+                "table.forumline h4.forumlink a[href*='viewforum.php'], " +
+                "table.forumline span.sf_title a[href*='viewforum.php'], " +
+                "table.forums a[href*='viewforum.php?f='], " +
+                "#forums_wrap a[href*='viewforum.php?f=']"
+        )
         val seenChildIds = HashSet<String>()
         for (a in childAnchors) {
             val fid = forumIdRegex.find(a.attr("href"))?.groupValues?.getOrNull(1) ?: continue
             if (fid == forumId || !seenChildIds.add(fid)) continue
             val title = a.text().cleanSpaces()
-            if (title.isNotBlank()) {
+            if (title.isNotBlank() && !title.equals("Список форумов", ignoreCase = true)) {
                 childForums.add(ForumSection(forumId = fid, title = title, categoryTitle = forumTitle.orEmpty()))
             }
         }

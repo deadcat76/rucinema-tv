@@ -1,8 +1,15 @@
 package com.dlna.rucinema.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,11 +40,18 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -55,6 +70,7 @@ import com.dlna.rucinema.ui.components.CinemaBadge
 import com.dlna.rucinema.ui.components.TvActionButton
 import com.dlna.rucinema.ui.theme.CinemaColors
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TopicDetailOverlay(
     baseItem: ReleaseItem,
@@ -75,11 +91,28 @@ fun TopicDetailOverlay(
     val aura = remember(effectiveItem.topicId) {
         CinemaColors.ambientAura(effectiveItem.cleanTitle.hashCode())
     }
+    val playFocusRequester = remember(effectiveItem.topicId) { FocusRequester() }
+    val favoriteFocusRequester = remember(effectiveItem.topicId) { FocusRequester() }
+    val scrollState = rememberScrollState()
+
+    // Immediately pull TV D-Pad focus into this overlay (and onto Play as soon as topic details load)
+    LaunchedEffect(effectiveItem.topicId, details != null, isLoadingDetails) {
+        if (!isLoadingDetails && details != null) {
+            runCatching { playFocusRequester.requestFocus() }
+        } else {
+            runCatching { favoriteFocusRequester.requestFocus() }
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(CinemaColors.Background)
+            .focusGroup()
+            .focusProperties {
+                // Keep D-Pad Up/Down/Left/Right trapped inside this modal overlay (never leak to HomeScreen behind it)
+                exit = { FocusRequester.Cancel }
+            }
     ) {
         // 2026 Immersive Ambient Backdrop Artwork + Aura
         if (!poster.isNullOrBlank()) {
@@ -169,7 +202,7 @@ fun TopicDetailOverlay(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState)
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -261,6 +294,7 @@ fun TopicDetailOverlay(
                             },
                             icon = Icons.Default.PlayArrow,
                             isPrimary = true,
+                            modifier = Modifier.focusRequester(playFocusRequester),
                             onClick = { onPlayBuiltIn(details, if (effectiveItem.isSeries) null else resumeIdx) }
                         )
 
@@ -275,6 +309,7 @@ fun TopicDetailOverlay(
                         text = if (isFavorite) "В избранном" else "В избранное",
                         icon = if (isFavorite) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                         isSelected = isFavorite,
+                        modifier = Modifier.focusRequester(favoriteFocusRequester),
                         onClick = { onToggleFavorite(effectiveItem) }
                     )
 
@@ -297,17 +332,45 @@ fun TopicDetailOverlay(
                 if (details != null) {
                     if (details.description.isNotBlank()) {
                         Spacer(Modifier.height(18.dp))
-                        Text(
-                            text = details.description,
-                            color = CinemaColors.TextPrimary.copy(alpha = 0.90f),
-                            fontSize = 13.5.sp,
-                            lineHeight = 20.sp
-                        )
+                        val descInteraction = remember { MutableInteractionSource() }
+                        val descFocused by descInteraction.collectIsFocusedAsState()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (descFocused) Color.White.copy(alpha = 0.08f)
+                                    else Color.White.copy(alpha = 0.02f)
+                                )
+                                .border(
+                                    width = if (descFocused) 1.5.dp else 1.dp,
+                                    color = if (descFocused) Color.White.copy(alpha = 0.72f) else Color.Transparent,
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                                .focusable(interactionSource = descInteraction)
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = details.description,
+                                color = CinemaColors.TextPrimary.copy(alpha = 0.92f),
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp
+                            )
+                        }
                     }
 
                     if (details.specs.isNotEmpty()) {
                         Spacer(Modifier.height(16.dp))
+                        val specsInteraction = remember { MutableInteractionSource() }
+                        val specsFocused by specsInteraction.collectIsFocusedAsState()
                         BentoCard(
+                            modifier = Modifier
+                                .border(
+                                    width = if (specsFocused) 1.5.dp else 0.dp,
+                                    color = if (specsFocused) CinemaColors.IceBlue else Color.Transparent,
+                                    shape = RoundedCornerShape(22.dp)
+                                )
+                                .focusable(interactionSource = specsInteraction),
                             title = "Параметры релиза",
                             accentColor = CinemaColors.IceBlue
                         ) {
@@ -342,18 +405,34 @@ fun TopicDetailOverlay(
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp)
+                        ) {
                             items(details.screenshots) { shotUrl ->
+                                val shotInteraction = remember { MutableInteractionSource() }
+                                val shotFocused by shotInteraction.collectIsFocusedAsState()
+                                val shotScale by animateFloatAsState(
+                                    targetValue = if (shotFocused) 1.05f else 1.0f,
+                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    label = "shotScale"
+                                )
                                 AsyncImage(
                                     model = shotUrl,
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
+                                        .scale(shotScale)
                                         .width(204.dp)
                                         .height(114.dp)
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(CinemaColors.SurfaceElevated)
-                                        .border(1.dp, CinemaColors.GlassStroke, RoundedCornerShape(14.dp))
+                                        .border(
+                                            width = if (shotFocused) 2.dp else 1.dp,
+                                            color = if (shotFocused) Color.White else CinemaColors.GlassStroke,
+                                            shape = RoundedCornerShape(14.dp)
+                                        )
+                                        .focusable(interactionSource = shotInteraction)
                                 )
                             }
                         }
@@ -372,6 +451,7 @@ fun TopicDetailOverlay(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TorrentLoadingAndEpisodesOverlay(
     sessionState: TorrentSessionState,
@@ -383,10 +463,19 @@ fun TorrentLoadingAndEpisodesOverlay(
 
     BackHandler(onBack = onCancel)
 
+    val modalPrimaryFocus = remember(sessionState::class) { FocusRequester() }
+    LaunchedEffect(sessionState::class) {
+        runCatching { modalPrimaryFocus.requestFocus() }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.88f))
+            .focusGroup()
+            .focusProperties {
+                exit = { FocusRequester.Cancel }
+            }
             .padding(40.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -415,11 +504,17 @@ fun TorrentLoadingAndEpisodesOverlay(
                         )
                     }
                     Spacer(Modifier.height(18.dp))
-                    TvActionButton(text = "Отмена", onClick = onCancel)
+                    TvActionButton(
+                        text = "Отмена",
+                        modifier = Modifier.focusRequester(modalPrimaryFocus),
+                        onClick = onCancel
+                    )
                 }
             }
 
             is TorrentSessionState.AwaitingFileSelection -> {
+                val targetIndex = sessionState.files.indexOfFirst { it.index == lastWatchedFileIndex }
+                    .takeIf { it >= 0 } ?: 0
                 BentoCard(
                     modifier = Modifier
                         .width(760.dp)
@@ -433,7 +528,7 @@ fun TorrentLoadingAndEpisodesOverlay(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(bottom = 12.dp)
                     ) {
-                        items(sessionState.files, key = { it.index }) { vf ->
+                        itemsIndexed(sessionState.files, key = { _, item -> item.index }) { idx, vf ->
                             val isLastWatched = lastWatchedFileIndex == vf.index
                             val label = buildString {
                                 if (vf.episodeLabel != null) {
@@ -448,7 +543,9 @@ fun TorrentLoadingAndEpisodesOverlay(
                                 icon = Icons.Default.PlayArrow,
                                 isSelected = isLastWatched,
                                 onClick = { onSelectFile(vf) },
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(if (idx == targetIndex) Modifier.focusRequester(modalPrimaryFocus) else Modifier)
                             )
                         }
                     }
@@ -492,7 +589,11 @@ fun TorrentLoadingAndEpisodesOverlay(
                     }
 
                     Spacer(Modifier.height(18.dp))
-                    TvActionButton(text = "Остановить", onClick = onCancel)
+                    TvActionButton(
+                        text = "Остановить",
+                        modifier = Modifier.focusRequester(modalPrimaryFocus),
+                        onClick = onCancel
+                    )
                 }
             }
 
@@ -508,7 +609,12 @@ fun TorrentLoadingAndEpisodesOverlay(
                         fontSize = 13.5.sp
                     )
                     Spacer(Modifier.height(18.dp))
-                    TvActionButton(text = "Закрыть", isPrimary = true, onClick = onCancel)
+                    TvActionButton(
+                        text = "Закрыть",
+                        isPrimary = true,
+                        modifier = Modifier.focusRequester(modalPrimaryFocus),
+                        onClick = onCancel
+                    )
                 }
             }
 

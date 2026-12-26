@@ -41,10 +41,16 @@ class BuiltInTorrentEngine(
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Use internal app cacheDir (direct kernel ext4/f2fs) instead of externalCacheDir (Android 11+ FUSE MediaProvider),
+    // preventing MediaProvider libfuse_jni SIGABRT crashes under concurrent libtorrent writes + HTTP Range reads.
     private val rootCacheDir: File = File(
-        context.externalCacheDir ?: context.cacheDir,
+        appContext.cacheDir,
         "torrent_stream_cache"
     ).apply { mkdirs() }
+
+    private val legacyExternalCacheDir: File? = appContext.externalCacheDir?.let {
+        File(it, "torrent_stream_cache")
+    }
 
     private val sessionManager = SessionManager()
     private val localHttpServer = LocalTorrentHttpServer()
@@ -316,8 +322,7 @@ class BuiltInTorrentEngine(
             firstPiece = firstPiece,
             lastPiece = lastPiece,
             pieceLen = pieceLen,
-            prebufferPiecesNeeded = prebufferPiecesNeeded,
-            prebufferTargetBytes = prebufferTargetBytes
+            prebufferPiecesNeeded = prebufferPiecesNeeded
         )
     }
 
@@ -391,8 +396,7 @@ class BuiltInTorrentEngine(
         firstPiece: Int,
         lastPiece: Int,
         pieceLen: Long,
-        prebufferPiecesNeeded: Int,
-        prebufferTargetBytes: Long
+        prebufferPiecesNeeded: Int
     ) {
         monitorJob = scope.launch {
             var isReady = false
@@ -570,6 +574,7 @@ class BuiltInTorrentEngine(
         val bytesBefore = calculateCacheSizeBytes()
         runCatching {
             rootCacheDir.listFiles()?.forEach { it.deleteRecursively() }
+            legacyExternalCacheDir?.deleteRecursively()
         }
         return bytesBefore
     }
@@ -584,6 +589,7 @@ class BuiltInTorrentEngine(
      */
     private fun enforceStorageBudget() {
         runCatching {
+            legacyExternalCacheDir?.takeIf { it.exists() }?.deleteRecursively()
             val maxBytes = settingsRepository.settings.value.maxCacheSizeMb.coerceAtLeast(512) * 1024L * 1024L
             val children = rootCacheDir.listFiles()
                 ?.filter { it.name != "magnet_meta" }

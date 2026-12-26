@@ -139,8 +139,11 @@ fun CinemaPlayerScreen(
     }
 
     val exoPlayer = remember(context) {
+        // Use hardware MediaCodec decoders first (Mi Box S Amlogic H.264/HEVC 4K HDR)
+        // with automatic fallback to Jellyfin FFmpeg software decoders (AC3, E-AC3, DTS, TrueHD, FLAC, Opus)
         val renderersFactory = DefaultRenderersFactory(context)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 45_000, 2_500, 5_000)
@@ -480,6 +483,13 @@ fun CinemaPlayerScreen(
 
                     Spacer(Modifier.width(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (activeFile.name.endsWith(".avi", ignoreCase = true)) {
+                            CinemaBadge(
+                                text = "AVI (XviD) • при артефактах → Vimu/VLC",
+                                backgroundColor = Color(0x33F97316),
+                                textColor = Color(0xFFFDBA74)
+                            )
+                        }
                         CinemaBadge(
                             text = "⚡ ${liveStats.speedFormatted}",
                             backgroundColor = Color(0x2634D399),
