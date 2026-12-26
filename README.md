@@ -4,6 +4,14 @@ Android TV / Google TV приложение для ТВ-приставки **Xia
 
 ---
 
+## Разработка 1.2.1
+
+В подборках учитываются свежесть и популярность раздач. Встроенный движок сначала загружает стартовые части и хвост файла, затем расширяет окно чтения. Добавлена диагностика ошибок записи и проверки частей.
+
+[Последний опубликованный APK](https://github.com/deadcat76/rucinema-tv/releases/latest) · [История версий](CHANGELOG.md) · [План](docs/ROADMAP.md)
+
+Для Codex и Antigravity откройте корень Git-копии и начните с [AGENTS.md](AGENTS.md). Доступны [состояние разработки](docs/CURRENT_STATE.md), [переход между средами](docs/DEVELOPMENT.md), [архитектура](docs/ARCHITECTURE.md), [тестирование](docs/TESTING.md) и [публикация](docs/RELEASE.md).
+
 ## Версия 1.2.0
 
 - Возврат из карточки восстанавливает фокус на исходном постере. Повторное нажатие «Назад» из ряда переводит фокус на активную вкладку.
@@ -61,10 +69,10 @@ Android TV / Google TV приложение для ТВ-приставки **Xia
 
 ## Установка на Xiaomi Mi Box S (2nd Gen)
 
-1. Скачайте готовый `RuCinemaTV-MiBoxS.apk` из раздела **Releases** репозитория.
+1. Скачайте APK из раздела **Assets** последнего [релиза](https://github.com/deadcat76/rucinema-tv/releases/latest). В команде ниже подставьте имя скачанного файла.
 2. Передайте файл на приставку через приложение **Send Files to TV**, USB-накопитель или по ADB:
    ```powershell
    adb connect <IP-приставки>:5555
-   adb install -r RuCinemaTV-MiBoxS.apk
+   adb install -r RuCinema-TV-1.2.0.apk
    ```
 3. Запустите **RuCinema TV** с главного экрана Google TV.

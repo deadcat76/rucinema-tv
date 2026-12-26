@@ -27,6 +27,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
 
 data class EnrichedTopicMeta(
@@ -138,33 +139,138 @@ class RuTrackerRepository(
     }
 
     /**
-     * Loads releases for a curated CinemaCollection by fetching its mapped subforums,
-     * automatically expanding parent category forums if needed, and sorting by active seeders.
+     * Loads releases for a curated CinemaCollection:
+     * - When authenticated, queries tracker.php sorted by active seeders descending (o=10&s=2) across the shelf's
+     *   HD/4K forums — and for "hot_new_movies" explicitly queries recent years (e.g. 2026/2025/2024) so classic
+     *   1960s-1990s remasters never pollute New Releases.
+     * - Falls back cleanly to viewforum.php in Guest mode, still enforcing year freshness & HD preference.
+     * - Deduplicates by normalized movie title so shelves show diverse unique titles instead of 5 rips of one movie.
      */
     suspend fun loadCollectionReleases(
         collection: CinemaCollection,
         maxForumsToFetch: Int = 2
     ): List<ReleaseItem> = coroutineScope {
         val base = forumBase()
-        val targetForums = collection.forumIds.take(maxForumsToFetch)
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR).coerceIn(2025, 2030)
 
-        val fetchedLists = targetForums.map { fid ->
-            async(Dispatchers.IO) {
-                runCatching { fetchReleasesFromForum(fid, base) }.getOrDefault(emptyList())
+        var rawItems: List<ReleaseItem> = emptyList()
+
+        if (networkManager.hasActiveSession()) {
+            val trackerForums = collection.forumIds.take(4).joinToString(",")
+            if (trackerForums.isNotBlank()) {
+                rawItems = if (collection.id == "hot_new_movies") {
+                    fetchRecentHotReleasesViaTracker(base, trackerForums, currentYear)
+                } else {
+                    fetchTopSeededReleasesViaTracker(base, trackerForums)
+                }
             }
-        }.awaitAll()
+        }
 
-        val merged = fetchedLists.flatten()
-            .distinctBy { it.topicId }
-            .sortedWith(
+        // Guest mode or tracker.php fallback -> viewforum.php
+        if (rawItems.isEmpty()) {
+            val targetForums = collection.forumIds.take(maxForumsToFetch.coerceAtLeast(if (collection.id == "hot_new_movies") 3 else maxForumsToFetch))
+            rawItems = targetForums.map { fid ->
+                async(Dispatchers.IO) {
+                    runCatching { fetchReleasesFromForum(fid, base) }.getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
+        }
+
+        rawItems.forEach(guestCatalog::add)
+
+        val curated = curateCollectionItems(
+            items = rawItems,
+            collectionId = collection.id,
+            currentYear = currentYear
+        )
+
+        curated.map { applyCachedMeta(it) }
+    }
+
+    private suspend fun fetchRecentHotReleasesViaTracker(
+        base: String,
+        trackerForums: String,
+        currentYear: Int
+    ): List<ReleaseItem> = coroutineScope {
+        val primaryYears = listOf(currentYear, currentYear - 1)
+        val primaryResults = primaryYears.map { yr ->
+            async(Dispatchers.IO) {
+                runCatching {
+                    val url = "$base/tracker.php?f=$trackerForums&nm=$yr&o=10&s=2"
+                    val html = networkManager.getHtml(url, referer = "$base/index.php")
+                    RuTrackerHtmlParser.parseSearchPage(html, "$base/")
+                }.getOrDefault(emptyList())
+            }
+        }.awaitAll().flatten()
+
+        val validPrimary = primaryResults.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 1 }
+        if (validPrimary.distinctBy { normalizeTitleKey(it.cleanTitle) }.size >= 16) {
+            return@coroutineScope primaryResults
+        }
+
+        // Supplement with (currentYear - 2) if current year is still early or light on releases
+        val fallbackYear = currentYear - 2
+        val extra = runCatching {
+            val url = "$base/tracker.php?f=$trackerForums&nm=$fallbackYear&o=10&s=2"
+            val html = networkManager.getHtml(url, referer = "$base/index.php")
+            RuTrackerHtmlParser.parseSearchPage(html, "$base/")
+        }.getOrDefault(emptyList())
+
+        primaryResults + extra
+    }
+
+    private suspend fun fetchTopSeededReleasesViaTracker(
+        base: String,
+        trackerForums: String
+    ): List<ReleaseItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "$base/tracker.php?f=$trackerForums&o=10&s=2"
+            val html = networkManager.getHtml(url, referer = "$base/index.php")
+            RuTrackerHtmlParser.parseSearchPage(html, "$base/")
+        }.getOrDefault(emptyList())
+    }
+
+    private fun curateCollectionItems(
+        items: List<ReleaseItem>,
+        collectionId: String,
+        currentYear: Int
+    ): List<ReleaseItem> {
+        val uniqueTopics = items.distinctBy { it.topicId }
+        val filtered = if (collectionId == "hot_new_movies") {
+            val strictRecent = uniqueTopics.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 2 }
+            when {
+                strictRecent.size >= 6 -> strictRecent
+                else -> uniqueTopics.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 4 }
+                    .ifEmpty { uniqueTopics }
+            }
+        } else {
+            uniqueTopics
+        }
+
+        val sorted = if (collectionId == "hot_new_movies") {
+            filtered.sortedWith(
+                compareByDescending<ReleaseItem> { !isLegacyAviOrSdRelease(it) }
+                    .thenByDescending { (it.year?.toIntOrNull() ?: 0) >= currentYear - 1 }
+                    .thenByDescending { it.seeders }
+                    .thenByDescending { it.year?.toIntOrNull() ?: 0 }
+            )
+        } else {
+            filtered.sortedWith(
                 compareByDescending<ReleaseItem> { !isLegacyAviOrSdRelease(it) }
                     .thenByDescending { it.seeders }
             )
-            .take(36)
-            .map { applyCachedMeta(it) }
+        }
 
-        fetchedLists.flatten().forEach(guestCatalog::add)
-        merged
+        // Deduplicate multiple rips of the exact same movie so each card on a shelf is a distinct title
+        val distinctMovies = sorted.distinctBy { normalizeTitleKey(it.cleanTitle) }
+        return (if (distinctMovies.size >= 8) distinctMovies else sorted).take(36)
+    }
+
+    private fun normalizeTitleKey(title: String): String {
+        return title.lowercase()
+            .replace('ё', 'е')
+            .replace(Regex("""[^a-zа-я0-9]+"""), " ")
+            .trim()
     }
 
     private fun isLegacyAviOrSdRelease(item: ReleaseItem): Boolean {
