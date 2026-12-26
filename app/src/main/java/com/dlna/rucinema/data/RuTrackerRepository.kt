@@ -1,0 +1,340 @@
+package com.dlna.rucinema.data
+
+import android.content.Context
+import com.dlna.rucinema.data.model.CinemaCollection
+import com.dlna.rucinema.data.model.ForumCategory
+import com.dlna.rucinema.data.model.ReleaseItem
+import com.dlna.rucinema.data.model.RuTrackerUserProfile
+import com.dlna.rucinema.data.model.TopicDetails
+import com.dlna.rucinema.data.parser.RuTrackerHtmlParser
+import com.dlna.rucinema.network.NetworkManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+data class EnrichedTopicMeta(
+    val posterUrl: String?,
+    val magnetUri: String?,
+    val ratingKp: String?,
+    val ratingImdb: String?
+)
+
+class RuTrackerRepository(
+    context: Context,
+    private val networkManager: NetworkManager,
+    private val settingsRepository: SettingsRepository
+) {
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prefetchSemaphore = Semaphore(3)
+    private val inFlightPrefetches = ConcurrentHashMap.newKeySet<String>()
+    private val topicDetailsCache = ConcurrentHashMap<String, TopicDetails>()
+    private val metaCacheFile = File(context.cacheDir, "rutracker_poster_meta_v1.json")
+
+    private val _enrichedMeta = MutableStateFlow<Map<String, EnrichedTopicMeta>>(loadMetaCacheFromDisk())
+    val enrichedMeta: StateFlow<Map<String, EnrichedTopicMeta>> = _enrichedMeta.asStateFlow()
+
+    // Cached releases across loaded shelves for instant Guest-mode fallback search
+    private val indexedGuestReleases = ConcurrentHashMap<String, ReleaseItem>()
+
+    private fun forumBase(): String = settingsRepository.settings.value.forumBaseUrl
+
+    /**
+     * Parses https://rutracker.org/forum/index.php to discover live categories and build collections.
+     */
+    suspend fun loadIndexAndCollections(): Pair<List<ForumCategory>, List<CinemaCollection>> =
+        withContext(Dispatchers.IO) {
+            val base = forumBase()
+            val html = networkManager.getHtml("$base/index.php")
+
+            // Opportunistically detect logged-in session & refresh user profile in background!
+            RuTrackerHtmlParser.parseHeaderSessionInfo(html, "$base/")?.let { headerInfo ->
+                if (settingsRepository.settings.value.rutrackerUsername != headerInfo.username) {
+                    settingsRepository.updateSettings { it.copy(rutrackerUsername = headerInfo.username) }
+                }
+                repoScope.launch {
+                    runCatching { refreshUserProfileFromHeader(headerInfo) }
+                }
+            }
+
+            val categories = RuTrackerHtmlParser.parseIndexPage(html, "$base/")
+            val collections = RuTrackerHtmlParser.buildCollectionsFromIndex(categories)
+            categories to collections
+        }
+
+    suspend fun fetchAndCacheUserProfile(): RuTrackerUserProfile? = withContext(Dispatchers.IO) {
+        val base = forumBase()
+        networkManager.syncSessionFromWebView()
+        val indexHtml = networkManager.getHtml("$base/index.php")
+        val headerInfo = RuTrackerHtmlParser.parseHeaderSessionInfo(indexHtml, "$base/")
+            ?: return@withContext null
+        settingsRepository.updateSettings { it.copy(rutrackerUsername = headerInfo.username) }
+        refreshUserProfileFromHeader(headerInfo)
+    }
+
+    private suspend fun refreshUserProfileFromHeader(
+        headerInfo: RuTrackerHtmlParser.HeaderSessionInfo
+    ): RuTrackerUserProfile = withContext(Dispatchers.IO) {
+        val base = forumBase()
+        val profileUrl = headerInfo.profileUrl
+            ?: if (headerInfo.userId.isNotBlank()) "$base/profile.php?mode=viewprofile&u=${headerInfo.userId}" else null
+
+        val profile = if (!profileUrl.isNullOrBlank()) {
+            runCatching {
+                val profileHtml = networkManager.getHtml(profileUrl, referer = "$base/index.php")
+                RuTrackerHtmlParser.parseUserProfilePage(
+                    html = profileHtml,
+                    baseUrl = "$base/",
+                    fallbackUsername = headerInfo.username,
+                    fallbackUserId = headerInfo.userId,
+                    pmStatus = headerInfo.pmStatus
+                )
+            }.getOrElse {
+                RuTrackerUserProfile(
+                    username = headerInfo.username,
+                    userId = headerInfo.userId,
+                    pmStatus = headerInfo.pmStatus
+                )
+            }
+        } else {
+            RuTrackerUserProfile(
+                username = headerInfo.username,
+                userId = headerInfo.userId,
+                pmStatus = headerInfo.pmStatus
+            )
+        }
+        settingsRepository.saveUserProfile(profile)
+        profile
+    }
+
+    /**
+     * Loads releases for a curated CinemaCollection by fetching its mapped subforums,
+     * automatically expanding parent category forums if needed, and sorting by active seeders.
+     */
+    suspend fun loadCollectionReleases(
+        collection: CinemaCollection,
+        maxForumsToFetch: Int = 2
+    ): List<ReleaseItem> = coroutineScope {
+        val base = forumBase()
+        val targetForums = collection.forumIds.take(maxForumsToFetch)
+
+        val fetchedLists = targetForums.map { fid ->
+            async(Dispatchers.IO) {
+                runCatching { fetchReleasesFromForum(fid, base) }.getOrDefault(emptyList())
+            }
+        }.awaitAll()
+
+        val merged = fetchedLists.flatten()
+            .distinctBy { it.topicId }
+            .sortedByDescending { it.seeders }
+            .take(36)
+            .map { applyCachedMeta(it) }
+
+        merged.forEach { indexedGuestReleases[it.topicId] = it }
+        merged
+    }
+
+    /**
+     * Loads releases from any single RuTracker forum ID (viewforum.php?f=ID).
+     */
+    suspend fun loadForumSection(forumId: String): List<ReleaseItem> = withContext(Dispatchers.IO) {
+        val list = fetchReleasesFromForum(forumId, forumBase())
+            .sortedByDescending { it.seeders }
+            .map { applyCachedMeta(it) }
+        list.forEach { indexedGuestReleases[it.topicId] = it }
+        list
+    }
+
+    private suspend fun fetchReleasesFromForum(forumId: String, base: String): List<ReleaseItem> {
+        val url = "$base/viewforum.php?f=$forumId"
+        val html = networkManager.getHtml(url, referer = "$base/index.php")
+        val parsed = RuTrackerHtmlParser.parseForumPage(html, "$base/", forumId = forumId)
+
+        if (parsed.topics.isNotEmpty()) {
+            return parsed.topics
+        }
+
+        // Container board on index.php -> follow first 2 child subforums
+        if (parsed.childForums.isNotEmpty()) {
+            return coroutineScope {
+                parsed.childForums.take(2).map { child ->
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            val childHtml = networkManager.getHtml(
+                                "$base/viewforum.php?f=${child.forumId}",
+                                referer = url
+                            )
+                            RuTrackerHtmlParser.parseForumPage(childHtml, "$base/", forumId = child.forumId).topics
+                        }.getOrDefault(emptyList())
+                    }
+                }.awaitAll().flatten()
+            }
+        }
+        return emptyList()
+    }
+
+    /**
+     * Searches RuTracker via tracker.php?nm=... (when authenticated) with automatic fallback
+     * to searching across indexed forum releases in Guest mode.
+     */
+    suspend fun search(query: String): List<ReleaseItem> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@withContext emptyList()
+
+        // Allow pasting a direct RuTracker topic URL or topic ID!
+        val directTopicMatch = Regex("""viewtopic\.php\?t=(\d+)""").find(trimmed)?.groupValues?.getOrNull(1)
+            ?: trimmed.takeIf { it.all(Char::isDigit) && it.length in 5..9 }
+        if (directTopicMatch != null) {
+            val details = loadTopicDetails(directTopicMatch)
+            return@withContext listOf(details.release)
+        }
+
+        val base = forumBase()
+        if (networkManager.hasActiveSession()) {
+            runCatching {
+                val encoded = networkManager.encodeWin1251Query(trimmed)
+                // o=10&s=2 sorts tracker.php results by seeders descending
+                val url = "$base/tracker.php?nm=$encoded&o=10&s=2"
+                val html = networkManager.getHtml(url, referer = "$base/index.php")
+                val results = RuTrackerHtmlParser.parseSearchPage(html, "$base/")
+                if (results.isNotEmpty()) {
+                    return@withContext results.take(50).map { applyCachedMeta(it) }
+                }
+            }
+        }
+
+        // Guest-mode search fallback across already-loaded + cinema subforums
+        val tokens = trimmed.lowercase().split(' ').filter { it.isNotBlank() }
+        indexedGuestReleases.values
+            .filter { item ->
+                val hay = "${item.rawTitle} ${item.genres.orEmpty()} ${item.countries.orEmpty()}".lowercase()
+                tokens.all { hay.contains(it) }
+            }
+            .sortedByDescending { it.seeders }
+            .map { applyCachedMeta(it) }
+    }
+
+    /**
+     * Loads full movie/series details, high-res poster, screenshots, and magnet link from viewtopic.php.
+     */
+    suspend fun loadTopicDetails(topicId: String, fallbackItem: ReleaseItem? = null): TopicDetails =
+        withContext(Dispatchers.IO) {
+            topicDetailsCache[topicId]?.let { return@withContext it }
+
+            val base = forumBase()
+            val url = "$base/viewtopic.php?t=$topicId"
+            val html = networkManager.getHtml(url, referer = "$base/index.php")
+            val details = RuTrackerHtmlParser.parseTopicDetails(html, "$base/", fallbackItem)
+
+            topicDetailsCache[topicId] = details
+            cacheEnrichedMeta(
+                topicId = topicId,
+                meta = EnrichedTopicMeta(
+                    posterUrl = details.posterUrl,
+                    magnetUri = details.magnetUri,
+                    ratingKp = details.release.ratingKp,
+                    ratingImdb = details.release.ratingImdb
+                )
+            )
+            indexedGuestReleases[topicId] = details.release
+            settingsRepository.updateFavoriteMetadata(details.release)
+            details
+        }
+
+    /**
+     * Lazily prefetches movie poster & magnet link in background as poster cards scroll into view on TV.
+     */
+    fun requestPosterPrefetch(item: ReleaseItem) {
+        val topicId = item.topicId
+        if (_enrichedMeta.value.containsKey(topicId)) return
+        if (!inFlightPrefetches.add(topicId)) return
+
+        repoScope.launch {
+            try {
+                prefetchSemaphore.withPermit {
+                    if (!_enrichedMeta.value.containsKey(topicId)) {
+                        runCatching { loadTopicDetails(topicId, item) }
+                    }
+                }
+            } finally {
+                inFlightPrefetches.remove(topicId)
+            }
+        }
+    }
+
+    fun applyCachedMeta(item: ReleaseItem): ReleaseItem {
+        val meta = _enrichedMeta.value[item.topicId] ?: return item
+        return item.copy(
+            posterUrl = meta.posterUrl ?: item.posterUrl,
+            magnetUri = meta.magnetUri ?: item.magnetUri,
+            ratingKp = meta.ratingKp ?: item.ratingKp,
+            ratingImdb = meta.ratingImdb ?: item.ratingImdb
+        )
+    }
+
+    private fun cacheEnrichedMeta(topicId: String, meta: EnrichedTopicMeta) {
+        _enrichedMeta.update { current ->
+            val updated = LinkedHashMap(current)
+            updated[topicId] = meta
+            // Cap disk metadata entries at 600 items
+            while (updated.size > 600) {
+                val eldestKey = updated.keys.firstOrNull() ?: break
+                updated.remove(eldestKey)
+            }
+            saveMetaCacheToDisk(updated)
+            updated
+        }
+    }
+
+    private fun loadMetaCacheFromDisk(): Map<String, EnrichedTopicMeta> {
+        if (!metaCacheFile.exists()) return emptyMap()
+        return runCatching {
+            val root = JSONObject(metaCacheFile.readText())
+            val map = LinkedHashMap<String, EnrichedTopicMeta>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.getJSONObject(key)
+                map[key] = EnrichedTopicMeta(
+                    posterUrl = obj.optString("p").takeIf { it.isNotBlank() },
+                    magnetUri = obj.optString("m").takeIf { it.isNotBlank() },
+                    ratingKp = obj.optString("kp").takeIf { it.isNotBlank() },
+                    ratingImdb = obj.optString("imdb").takeIf { it.isNotBlank() }
+                )
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    @Synchronized
+    private fun saveMetaCacheToDisk(map: Map<String, EnrichedTopicMeta>) {
+        runCatching {
+            val root = JSONObject()
+            map.forEach { (topicId, meta) ->
+                root.put(
+                    topicId,
+                    JSONObject().apply {
+                        put("p", meta.posterUrl ?: "")
+                        put("m", meta.magnetUri ?: "")
+                        put("kp", meta.ratingKp ?: "")
+                        put("imdb", meta.ratingImdb ?: "")
+                    }
+                )
+            }
+            metaCacheFile.writeText(root.toString())
+        }
+    }
+}

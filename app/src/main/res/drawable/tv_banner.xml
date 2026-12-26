@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep Cinema Background -->
+    <path
+        android:fillColor="#0D1321"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Accent Glow -->
+    <path
+        android:fillColor="#1A2744"
+        android:pathData="M0,0 L210,0 L140,180 L0,180 Z" />
+    <!-- Gold/Amber Film Play Badge -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M56,52 C56,45 62,40 69,40 L115,40 C122,40 128,45 128,52 L128,128 C128,135 122,140 115,140 L69,140 C62,140 56,135 56,128 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M81,68 L111,90 L81,112 Z" />
+    <!-- Stylized "RC" Cinema Bars on right -->
+    <path
+        android:fillColor="#F5C518"
+        android:pathData="M150,64h114v10h-114z" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M150,86h90v8h-90z" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M150,106h68v6h-68z" />
+</vector>

@@ -1,0 +1,801 @@
+package com.dlna.rucinema.player
+
+import android.app.Activity
+import android.view.KeyEvent
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import com.dlna.rucinema.data.model.TorrentVideoFile
+import com.dlna.rucinema.torrent.LiveStreamStats
+import com.dlna.rucinema.ui.components.BentoCard
+import com.dlna.rucinema.ui.components.CinemaBadge
+import com.dlna.rucinema.ui.components.TvActionButton
+import com.dlna.rucinema.ui.theme.CinemaColors
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+private data class SelectableTrack(
+    val group: TrackGroup,
+    val trackIndex: Int,
+    val label: String,
+    val isSelected: Boolean
+)
+
+private enum class PlayerSideSheet {
+    NONE, AUDIO, SUBTITLES, EPISODES
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun CinemaPlayerScreen(
+    movieTitle: String,
+    streamUrl: String,
+    activeFile: TorrentVideoFile,
+    allFiles: List<TorrentVideoFile>,
+    liveStats: LiveStreamStats,
+    initialPositionMs: Long,
+    onSwitchEpisode: (TorrentVideoFile) -> Unit,
+    onOpenInExternalPlayer: (Long) -> Unit,
+    onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
+    onExitPlayer: () -> Unit
+) {
+    val context = LocalContext.current
+    val rootFocusRequester = remember { FocusRequester() }
+
+    var showOsd by remember { mutableStateOf(true) }
+    var osdInteractionTick by remember { mutableIntStateOf(0) }
+    var activeSheet by remember { mutableStateOf(PlayerSideSheet.NONE) }
+
+    var isPlaying by remember { mutableStateOf(true) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var playerError by remember { mutableStateOf<String?>(null) }
+    var positionMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var hasAppliedInitialSeek by remember(streamUrl) { mutableStateOf(false) }
+
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var audioTracks by remember { mutableStateOf<List<SelectableTrack>>(emptyList()) }
+    var subtitleTracks by remember { mutableStateOf<List<SelectableTrack>>(emptyList()) }
+    var subtitlesDisabled by remember { mutableStateOf(false) }
+
+    DisposableEffect(context) {
+        val window = (context as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    val exoPlayer = remember(context) {
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 45_000, 2_500, 5_000)
+            .build()
+
+        ExoPlayer.Builder(context, renderersFactory)
+            .setLoadControl(loadControl)
+            .build()
+    }
+
+    fun refreshTrackLists(tracks: Tracks) {
+        val audios = mutableListOf<SelectableTrack>()
+        val subs = mutableListOf<SelectableTrack>()
+
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    val lang = fmt.language?.let { Locale(it).getDisplayLanguage(Locale("ru")) }
+                        ?.replaceFirstChar { it.uppercase() }
+                    val channels = when (fmt.channelCount) {
+                        6 -> "5.1"
+                        8 -> "7.1"
+                        2 -> "2.0"
+                        1 -> "Mono"
+                        else -> if (fmt.channelCount > 0) "${fmt.channelCount}ch" else null
+                    }
+                    val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase()
+                    val title = listOfNotNull(fmt.label, lang, codec, channels)
+                        .distinct()
+                        .joinToString(" • ")
+                        .ifBlank { "Аудиодорожка #${audios.size + 1}" }
+
+                    audios.add(
+                        SelectableTrack(
+                            group = group.mediaTrackGroup,
+                            trackIndex = i,
+                            label = title,
+                            isSelected = group.isTrackSelected(i)
+                        )
+                    )
+                }
+            } else if (group.type == C.TRACK_TYPE_TEXT) {
+                for (i in 0 until group.length) {
+                    val fmt = group.getTrackFormat(i)
+                    val lang = fmt.language?.let { Locale(it).getDisplayLanguage(Locale("ru")) }
+                        ?.replaceFirstChar { it.uppercase() }
+                    val title = listOfNotNull(fmt.label, lang)
+                        .distinct()
+                        .joinToString(" • ")
+                        .ifBlank { "Субтитры #${subs.size + 1}" }
+
+                    subs.add(
+                        SelectableTrack(
+                            group = group.mediaTrackGroup,
+                            trackIndex = i,
+                            label = title,
+                            isSelected = group.isTrackSelected(i)
+                        )
+                    )
+                }
+            }
+        }
+        audioTracks = audios
+        subtitleTracks = subs
+        subtitlesDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+    }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    if (!hasAppliedInitialSeek && initialPositionMs > 10_000L) {
+                        val safeSeek = if (durationMs > 0L && initialPositionMs > durationMs - 15_000L) 0L else initialPositionMs
+                        if (safeSeek > 0L) exoPlayer.seekTo(safeSeek)
+                        hasAppliedInitialSeek = true
+                    }
+                }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                refreshTrackLists(tracks)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                playerError = "Формат видео не поддерживается встроенным декодером (${error.errorCodeName}). Откройте поток во внешнем плеере (Vimu / VLC)."
+                showOsd = true
+            }
+        }
+
+        exoPlayer.addListener(listener)
+        onDispose {
+            val finalPos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val finalDur = exoPlayer.duration.coerceAtLeast(0L)
+            if (finalPos > 5_000L) onSaveProgress(finalPos, finalDur)
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
+        }
+    }
+
+    LaunchedEffect(streamUrl) {
+        playerError = null
+        isBuffering = true
+        exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+        showOsd = true
+        osdInteractionTick++
+    }
+
+    LaunchedEffect(exoPlayer) {
+        var ticks = 0
+        while (true) {
+            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration
+            if (dur > 0L) durationMs = dur
+            ticks++
+            if (ticks % 10 == 0 && positionMs > 10_000L) {
+                onSaveProgress(positionMs, durationMs)
+            }
+            delay(1000)
+        }
+    }
+
+    LaunchedEffect(showOsd, osdInteractionTick, isPlaying, activeSheet, playerError) {
+        if (showOsd && isPlaying && activeSheet == PlayerSideSheet.NONE && playerError == null) {
+            delay(5500)
+            showOsd = false
+            runCatching { rootFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { rootFocusRequester.requestFocus() }
+    }
+
+    BackHandler {
+        when {
+            activeSheet != PlayerSideSheet.NONE -> activeSheet = PlayerSideSheet.NONE
+            showOsd && playerError == null -> {
+                showOsd = false
+                runCatching { rootFocusRequester.requestFocus() }
+            }
+            else -> {
+                onSaveProgress(exoPlayer.currentPosition.coerceAtLeast(0L), exoPlayer.duration.coerceAtLeast(0L))
+                onExitPlayer()
+            }
+        }
+    }
+
+    fun seekRelative(deltaMs: Long) {
+        val target = (exoPlayer.currentPosition + deltaMs)
+            .coerceAtLeast(0L)
+            .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
+        exoPlayer.seekTo(target)
+        positionMs = target
+        showOsd = true
+        osdInteractionTick++
+    }
+
+    val currentIdxInList = remember(allFiles, activeFile) {
+        allFiles.indexOfFirst { it.index == activeFile.index }
+    }
+    val nextEpisodeFile = if (currentIdxInList >= 0 && currentIdxInList + 1 < allFiles.size) {
+        allFiles[currentIdxInList + 1]
+    } else {
+        null
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .focusRequester(rootFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                osdInteractionTick++
+
+                if (!showOsd && activeSheet == PlayerSideSheet.NONE) {
+                    when (keyEvent.nativeKeyEvent.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_CENTER,
+                        KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            showOsd = true
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT,
+                        KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                            seekRelative(-15_000L)
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT,
+                        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                            seekRelative(+15_000L)
+                            true
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP,
+                        KeyEvent.KEYCODE_DPAD_DOWN,
+                        KeyEvent.KEYCODE_MENU -> {
+                            showOsd = true
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    when (keyEvent.nativeKeyEvent.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                            seekRelative(-15_000L)
+                            true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                            seekRelative(+15_000L)
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                PlayerView(ctx).apply {
+                    useController = false
+                    player = exoPlayer
+                    keepScreenOn = true
+                    this.resizeMode = resizeMode
+                }
+            },
+            update = { view ->
+                if (view.player !== exoPlayer) view.player = exoPlayer
+                view.resizeMode = resizeMode
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        if (isBuffering && playerError == null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(50))
+                    .background(CinemaColors.GlassDock)
+                    .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(50))
+                    .padding(horizontal = 22.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(
+                    color = CinemaColors.Crimson,
+                    modifier = Modifier.size(22.dp),
+                    strokeWidth = 2.5.dp
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = "Буферизация • ${liveStats.speedFormatted} (пиры: ${liveStats.peers})",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        if (playerError != null) {
+            BentoCard(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .width(560.dp),
+                title = "Требуется внешний видеодекодер",
+                accentColor = CinemaColors.Crimson
+            ) {
+                Text(text = playerError.orEmpty(), color = Color.White, fontSize = 14.sp)
+                Spacer(Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvActionButton(
+                        text = "Открыть в Vimu / VLC",
+                        icon = Icons.AutoMirrored.Filled.OpenInNew,
+                        isPrimary = true,
+                        onClick = { onOpenInExternalPlayer(positionMs) }
+                    )
+                    TvActionButton(text = "Выйти", onClick = onExitPlayer)
+                }
+            }
+        }
+
+        // 2026 Floating Spatial Glass Player HUD
+        AnimatedVisibility(
+            visible = showOsd,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 28.dp, vertical = 22.dp)
+            ) {
+                // Floating Top Glass Capsule Header
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(CinemaColors.GlassDock)
+                        .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = movieTitle,
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val epSub = activeFile.episodeLabel ?: activeFile.name
+                        Text(
+                            text = "$epSub  •  ${activeFile.formattedSize}",
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(Modifier.width(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CinemaBadge(
+                            text = "⚡ ${liveStats.speedFormatted}",
+                            backgroundColor = Color(0x2634D399),
+                            textColor = CinemaColors.Emerald
+                        )
+                        CinemaBadge(
+                            text = "Пиры ${liveStats.peers}",
+                            backgroundColor = Color.White.copy(alpha = 0.08f),
+                            textColor = CinemaColors.IceBlue
+                        )
+                        CinemaBadge(
+                            text = liveStats.engineName,
+                            backgroundColor = Color(0x26FBBF24),
+                            textColor = CinemaColors.Gold
+                        )
+                    }
+                }
+
+                // Floating Bottom Glass Transport Deck
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(CinemaColors.GlassDock)
+                        .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(24.dp))
+                        .padding(horizontal = 22.dp, vertical = 16.dp)
+                ) {
+                    val progressFraction = if (durationMs > 0L) {
+                        (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = formatDuration(positionMs),
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = CinemaColors.CrimsonBright,
+                            trackColor = Color.White.copy(alpha = 0.22f)
+                        )
+                        Text(
+                            text = formatDuration(durationMs),
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 12.5.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvActionButton(
+                                text = if (isPlaying) "Пауза" else "Играть",
+                                icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                isPrimary = true,
+                                compact = true,
+                                onClick = {
+                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                }
+                            )
+                            TvActionButton(
+                                text = "-15с",
+                                icon = Icons.Default.FastRewind,
+                                compact = true,
+                                onClick = { seekRelative(-15_000L) }
+                            )
+                            TvActionButton(
+                                text = "+15с",
+                                icon = Icons.Default.FastForward,
+                                compact = true,
+                                onClick = { seekRelative(+15_000L) }
+                            )
+                            if (nextEpisodeFile != null) {
+                                TvActionButton(
+                                    text = "След. серия",
+                                    icon = Icons.Default.SkipNext,
+                                    compact = true,
+                                    onClick = {
+                                        onSaveProgress(positionMs, durationMs)
+                                        onSwitchEpisode(nextEpisodeFile)
+                                    }
+                                )
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TvActionButton(
+                                text = "Аудио (${audioTracks.size})",
+                                icon = Icons.Default.Audiotrack,
+                                isSelected = activeSheet == PlayerSideSheet.AUDIO,
+                                compact = true,
+                                onClick = {
+                                    activeSheet = if (activeSheet == PlayerSideSheet.AUDIO) PlayerSideSheet.NONE else PlayerSideSheet.AUDIO
+                                }
+                            )
+                            TvActionButton(
+                                text = "Субтитры",
+                                icon = Icons.Default.Subtitles,
+                                isSelected = activeSheet == PlayerSideSheet.SUBTITLES,
+                                compact = true,
+                                onClick = {
+                                    activeSheet = if (activeSheet == PlayerSideSheet.SUBTITLES) PlayerSideSheet.NONE else PlayerSideSheet.SUBTITLES
+                                }
+                            )
+                            if (allFiles.size > 1) {
+                                TvActionButton(
+                                    text = "Серии (${allFiles.size})",
+                                    icon = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                    isSelected = activeSheet == PlayerSideSheet.EPISODES,
+                                    compact = true,
+                                    onClick = {
+                                        activeSheet = if (activeSheet == PlayerSideSheet.EPISODES) PlayerSideSheet.NONE else PlayerSideSheet.EPISODES
+                                    }
+                                )
+                            }
+                            TvActionButton(
+                                text = when (resizeMode) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Заполнить"
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Растянуть"
+                                    else -> "Оригинал"
+                                },
+                                icon = Icons.Default.AspectRatio,
+                                compact = true,
+                                onClick = {
+                                    resizeMode = when (resizeMode) {
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    }
+                                }
+                            )
+                            TvActionButton(
+                                text = "Vimu/VLC",
+                                icon = Icons.AutoMirrored.Filled.OpenInNew,
+                                compact = true,
+                                onClick = {
+                                    exoPlayer.pause()
+                                    onOpenInExternalPlayer(positionMs)
+                                }
+                            )
+                            TvActionButton(
+                                text = "Выход",
+                                icon = Icons.Default.Close,
+                                compact = true,
+                                onClick = {
+                                    onSaveProgress(positionMs, durationMs)
+                                    onExitPlayer()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Floating Glass Side Drawer for Audio / Subtitles / Episodes
+        if (activeSheet != PlayerSideSheet.NONE) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(20.dp)
+                    .width(400.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(CinemaColors.Surface.copy(alpha = 0.96f))
+                    .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(24.dp))
+                    .padding(22.dp)
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = when (activeSheet) {
+                                PlayerSideSheet.AUDIO -> "Аудиодорожки"
+                                PlayerSideSheet.SUBTITLES -> "Субтитры"
+                                PlayerSideSheet.EPISODES -> "Список серий"
+                                PlayerSideSheet.NONE -> ""
+                            },
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        TvActionButton(
+                            text = "Закрыть",
+                            compact = true,
+                            onClick = { activeSheet = PlayerSideSheet.NONE }
+                        )
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+
+                    when (activeSheet) {
+                        PlayerSideSheet.AUDIO -> {
+                            if (audioTracks.isEmpty()) {
+                                Text("Дополнительные аудиодорожки не найдены", color = CinemaColors.TextSecondary)
+                            } else {
+                                LazyColumn(
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    contentPadding = PaddingValues(bottom = 12.dp)
+                                ) {
+                                    items(audioTracks) { track ->
+                                        TvActionButton(
+                                            text = track.label,
+                                            isSelected = track.isSelected,
+                                            onClick = {
+                                                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                    .buildUpon()
+                                                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                                                    .setOverrideForType(TrackSelectionOverride(track.group, track.trackIndex))
+                                                    .build()
+                                                activeSheet = PlayerSideSheet.NONE
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        PlayerSideSheet.SUBTITLES -> {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(bottom = 12.dp)
+                            ) {
+                                item {
+                                    TvActionButton(
+                                        text = "Отключить субтитры",
+                                        isSelected = subtitlesDisabled || subtitleTracks.none { it.isSelected },
+                                        onClick = {
+                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                .buildUpon()
+                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                                .build()
+                                            subtitlesDisabled = true
+                                            activeSheet = PlayerSideSheet.NONE
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                items(subtitleTracks) { sub ->
+                                    TvActionButton(
+                                        text = sub.label,
+                                        isSelected = !subtitlesDisabled && sub.isSelected,
+                                        onClick = {
+                                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                                                .buildUpon()
+                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                                .setOverrideForType(TrackSelectionOverride(sub.group, sub.trackIndex))
+                                                .build()
+                                            subtitlesDisabled = false
+                                            activeSheet = PlayerSideSheet.NONE
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+
+                        PlayerSideSheet.EPISODES -> {
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                contentPadding = PaddingValues(bottom = 12.dp)
+                            ) {
+                                items(allFiles, key = { it.index }) { vf ->
+                                    val title = (vf.episodeLabel ?: vf.name) + " (${vf.formattedSize})"
+                                    TvActionButton(
+                                        text = title,
+                                        isSelected = vf.index == activeFile.index,
+                                        onClick = {
+                                            activeSheet = PlayerSideSheet.NONE
+                                            if (vf.index != activeFile.index) {
+                                                onSaveProgress(positionMs, durationMs)
+                                                onSwitchEpisode(vf)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+                        }
+
+                        PlayerSideSheet.NONE -> Unit
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatDuration(ms: Long): String {
+    if (ms <= 0L) return "00:00"
+    val totalSec = ms / 1000L
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hours > 0L) String.format("%d:%02d:%02d", hours, mins, secs) else String.format("%02d:%02d", mins, secs)
+}

@@ -1,0 +1,518 @@
+package com.dlna.rucinema.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import com.dlna.rucinema.data.model.ReleaseItem
+import com.dlna.rucinema.data.model.TopicDetails
+import com.dlna.rucinema.data.model.TorrentVideoFile
+import com.dlna.rucinema.data.model.WatchHistoryItem
+import com.dlna.rucinema.torrent.TorrentSessionState
+import com.dlna.rucinema.ui.components.BentoCard
+import com.dlna.rucinema.ui.components.CinemaBadge
+import com.dlna.rucinema.ui.components.TvActionButton
+import com.dlna.rucinema.ui.theme.CinemaColors
+
+@Composable
+fun TopicDetailOverlay(
+    baseItem: ReleaseItem,
+    details: TopicDetails?,
+    isLoadingDetails: Boolean,
+    detailsError: String?,
+    isFavorite: Boolean,
+    historyEntry: WatchHistoryItem?,
+    onPlayBuiltIn: (TopicDetails, Int?) -> Unit,
+    onPlayExternal: (TopicDetails, Int?) -> Unit,
+    onToggleFavorite: (ReleaseItem) -> Unit,
+    onClose: () -> Unit
+) {
+    BackHandler(onBack = onClose)
+
+    val effectiveItem = details?.release ?: baseItem
+    val poster = details?.posterUrl ?: effectiveItem.posterUrl
+    val aura = remember(effectiveItem.topicId) {
+        CinemaColors.ambientAura(effectiveItem.cleanTitle.hashCode())
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CinemaColors.Background)
+    ) {
+        // 2026 Immersive Ambient Backdrop Artwork + Aura
+        if (!poster.isNullOrBlank()) {
+            AsyncImage(
+                model = poster,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .fillMaxWidth(0.55f)
+                    .fillMaxHeight()
+                    .alpha(0.24f)
+            )
+        }
+        Box(modifier = Modifier.fillMaxSize().background(aura))
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.horizontalGradient(
+                        0.0f to CinemaColors.Background,
+                        0.55f to CinemaColors.Background.copy(alpha = 0.94f),
+                        1.0f to CinemaColors.Background.copy(alpha = 0.78f)
+                    )
+                )
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 40.dp, vertical = 26.dp),
+            horizontalArrangement = Arrangement.spacedBy(32.dp)
+        ) {
+            // Left Floating Spatial Poster Column
+            Column(
+                modifier = Modifier.width(232.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(232.dp)
+                        .height(342.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(CinemaColors.SurfaceElevated)
+                        .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(22.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (!poster.isNullOrBlank()) {
+                        AsyncImage(
+                            model = poster,
+                            contentDescription = effectiveItem.cleanTitle,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            text = effectiveItem.cleanTitle,
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(20.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CinemaBadge(
+                        text = "● ${effectiveItem.seeders} сидов",
+                        backgroundColor = Color(0x2634D399),
+                        textColor = CinemaColors.Emerald
+                    )
+                    if (effectiveItem.sizeText.isNotBlank()) {
+                        CinemaBadge(
+                            text = effectiveItem.sizeText,
+                            backgroundColor = Color.White.copy(alpha = 0.08f)
+                        )
+                    }
+                }
+            }
+
+            // Right Cinema Info & Bento Specs Column
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val is4k = effectiveItem.qualityBadge.contains("4K")
+                    CinemaBadge(
+                        text = effectiveItem.qualityBadge,
+                        backgroundColor = if (is4k) CinemaColors.Gold else CinemaColors.Crimson,
+                        textColor = if (is4k) CinemaColors.FocusInk else Color.White
+                    )
+                    effectiveItem.audioBadge?.let {
+                        CinemaBadge(
+                            text = it,
+                            backgroundColor = Color.White.copy(alpha = 0.09f),
+                            textColor = CinemaColors.IceBlue
+                        )
+                    }
+                    effectiveItem.ratingKp?.let {
+                        CinemaBadge(
+                            text = "★ Кинопоиск $it",
+                            backgroundColor = Color(0x29FBBF24),
+                            textColor = CinemaColors.Gold
+                        )
+                    }
+                    effectiveItem.ratingImdb?.let {
+                        CinemaBadge(
+                            text = "IMDb $it",
+                            backgroundColor = Color(0x29FBBF24),
+                            textColor = CinemaColors.Gold
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = effectiveItem.cleanTitle,
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+
+                val subHeader = listOfNotNull(
+                    effectiveItem.originalTitle,
+                    effectiveItem.year,
+                    effectiveItem.countries,
+                    effectiveItem.genres,
+                    effectiveItem.seasonEpisodeInfo
+                ).joinToString("  •  ")
+
+                if (subHeader.isNotBlank()) {
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        text = subHeader,
+                        color = CinemaColors.TextSecondary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                // Capsule Action Bar
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isLoadingDetails) {
+                        CircularProgressIndicator(
+                            color = CinemaColors.Crimson,
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "Загружаем данные раздачи и Magnet...",
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 13.5.sp
+                        )
+                    } else if (details != null) {
+                        val resumeIdx = historyEntry?.lastFileIndex
+                        TvActionButton(
+                            text = if (historyEntry != null && historyEntry.positionMs > 30_000L) {
+                                "Продолжить просмотр"
+                            } else if (effectiveItem.isSeries) {
+                                "Выбрать серию"
+                            } else {
+                                "Смотреть сейчас"
+                            },
+                            icon = Icons.Default.PlayArrow,
+                            isPrimary = true,
+                            onClick = { onPlayBuiltIn(details, if (effectiveItem.isSeries) null else resumeIdx) }
+                        )
+
+                        TvActionButton(
+                            text = "Внешний плеер",
+                            icon = Icons.AutoMirrored.Filled.OpenInNew,
+                            onClick = { onPlayExternal(details, if (effectiveItem.isSeries) null else resumeIdx) }
+                        )
+                    }
+
+                    TvActionButton(
+                        text = if (isFavorite) "В избранном" else "В избранное",
+                        icon = if (isFavorite) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        isSelected = isFavorite,
+                        onClick = { onToggleFavorite(effectiveItem) }
+                    )
+
+                    TvActionButton(
+                        text = "Назад",
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        onClick = onClose
+                    )
+                }
+
+                if (detailsError != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Ошибка загрузки карточки: $detailsError",
+                        color = CinemaColors.CrimsonBright,
+                        fontSize = 13.5.sp
+                    )
+                }
+
+                if (details != null) {
+                    if (details.description.isNotBlank()) {
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            text = details.description,
+                            color = CinemaColors.TextPrimary.copy(alpha = 0.90f),
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.sp
+                        )
+                    }
+
+                    if (details.specs.isNotEmpty()) {
+                        Spacer(Modifier.height(16.dp))
+                        BentoCard(
+                            title = "Параметры релиза",
+                            accentColor = CinemaColors.IceBlue
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                details.specs.forEach { (k, v) ->
+                                    Row {
+                                        Text(
+                                            text = "$k: ",
+                                            color = CinemaColors.TextSecondary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = v,
+                                            color = CinemaColors.TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (details.screenshots.isNotEmpty()) {
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "Кадры из раздачи",
+                            color = CinemaColors.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(details.screenshots) { shotUrl ->
+                                AsyncImage(
+                                    model = shotUrl,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .width(204.dp)
+                                        .height(114.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(CinemaColors.SurfaceElevated)
+                                        .border(1.dp, CinemaColors.GlassStroke, RoundedCornerShape(14.dp))
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = effectiveItem.rawTitle,
+                        color = CinemaColors.TextMuted,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TorrentLoadingAndEpisodesOverlay(
+    sessionState: TorrentSessionState,
+    lastWatchedFileIndex: Int?,
+    onSelectFile: (TorrentVideoFile) -> Unit,
+    onCancel: () -> Unit
+) {
+    if (sessionState is TorrentSessionState.Idle || sessionState is TorrentSessionState.Ready) return
+
+    BackHandler(onBack = onCancel)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.88f))
+            .padding(40.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        when (sessionState) {
+            is TorrentSessionState.ResolvingMetadata -> {
+                BentoCard(
+                    modifier = Modifier.width(540.dp),
+                    title = "Подготовка торрент-потока",
+                    subtitle = sessionState.sourceLabel,
+                    accentColor = CinemaColors.Crimson
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            color = CinemaColors.Crimson,
+                            modifier = Modifier.size(32.dp),
+                            strokeWidth = 3.dp
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = sessionState.title,
+                            color = Color.White,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    TvActionButton(text = "Отмена", onClick = onCancel)
+                }
+            }
+
+            is TorrentSessionState.AwaitingFileSelection -> {
+                BentoCard(
+                    modifier = Modifier
+                        .width(760.dp)
+                        .fillMaxHeight(0.90f),
+                    title = "Выбор серии (${sessionState.files.size})",
+                    subtitle = "Загружается только выбранный файл — память приставки не тратится на весь сезон",
+                    accentColor = CinemaColors.Gold
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 12.dp)
+                    ) {
+                        items(sessionState.files, key = { it.index }) { vf ->
+                            val isLastWatched = lastWatchedFileIndex == vf.index
+                            val label = buildString {
+                                if (vf.episodeLabel != null) {
+                                    append(vf.episodeLabel).append("  •  ")
+                                }
+                                append(vf.name)
+                                append("  (${vf.formattedSize})")
+                                if (isLastWatched) append("  ★ Просмотрено последним")
+                            }
+                            TvActionButton(
+                                text = label,
+                                icon = Icons.Default.PlayArrow,
+                                isSelected = isLastWatched,
+                                onClick = { onSelectFile(vf) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    TvActionButton(text = "Закрыть", onClick = onCancel)
+                }
+            }
+
+            is TorrentSessionState.Buffering -> {
+                BentoCard(
+                    modifier = Modifier.width(620.dp),
+                    title = "Предварительная буферизация",
+                    subtitle = sessionState.file.episodeLabel ?: sessionState.file.name,
+                    accentColor = CinemaColors.Gold
+                ) {
+                    LinearProgressIndicator(
+                        progress = { sessionState.stats.bufferPercent / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = CinemaColors.Crimson,
+                        trackColor = Color.White.copy(alpha = 0.12f)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Буфер: ${sessionState.stats.bufferPercent}%   •   ⚡ ${sessionState.stats.speedFormatted}   •   Пиры: ${sessionState.stats.peers} (Сиды: ${sessionState.stats.seeds})",
+                        color = CinemaColors.IceBlue,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    if (sessionState.stats.stalledNoPeersSeconds >= 8 && sessionState.stats.peers == 0) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            text = "⚠ 0 пиров более ${sessionState.stats.stalledNoPeersSeconds} сек: ваш текущий VPN-сервер блокирует BitTorrent/P2P-трафик (трекеры сбрасывают соединение).\nРешение: в вашем VPN на ПК/приставке добавьте эмулятор (или приложение) в исключения VPN, либо выключите общий TUN-режим VPN и укажите локальный порт прокси VPN во вкладке «Сеть и прокси» (из эмулятора к ПК — 10.0.2.2).",
+                            color = CinemaColors.Gold,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(18.dp))
+                    TvActionButton(text = "Остановить", onClick = onCancel)
+                }
+            }
+
+            is TorrentSessionState.Error -> {
+                BentoCard(
+                    modifier = Modifier.width(540.dp),
+                    title = "Не удалось запустить поток",
+                    accentColor = CinemaColors.Crimson
+                ) {
+                    Text(
+                        text = sessionState.message,
+                        color = CinemaColors.TextPrimary,
+                        fontSize = 13.5.sp
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    TvActionButton(text = "Закрыть", isPrimary = true, onClick = onCancel)
+                }
+            }
+
+            else -> Unit
+        }
+    }
+}
