@@ -27,7 +27,6 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
 
 data class EnrichedTopicMeta(
@@ -151,14 +150,14 @@ class RuTrackerRepository(
         maxForumsToFetch: Int = 2
     ): List<ReleaseItem> = coroutineScope {
         val base = forumBase()
-        val currentYear = Calendar.getInstance().get(Calendar.YEAR).coerceIn(2025, 2030)
+        val currentYear = CollectionCurator.resolveReferenceYear()
 
         var rawItems: List<ReleaseItem> = emptyList()
 
         if (networkManager.hasActiveSession()) {
             val trackerForums = collection.forumIds.take(4).joinToString(",")
             if (trackerForums.isNotBlank()) {
-                rawItems = if (collection.id == "hot_new_movies") {
+                rawItems = if (collection.id == CollectionCurator.HOT_NEW_MOVIES_ID) {
                     fetchRecentHotReleasesViaTracker(base, trackerForums, currentYear)
                 } else {
                     fetchTopSeededReleasesViaTracker(base, trackerForums)
@@ -168,20 +167,24 @@ class RuTrackerRepository(
 
         // Guest mode or tracker.php fallback -> viewforum.php
         if (rawItems.isEmpty()) {
-            val targetForums = collection.forumIds.take(maxForumsToFetch.coerceAtLeast(if (collection.id == "hot_new_movies") 3 else maxForumsToFetch))
+            val targetForums = collection.forumIds.take(
+                maxForumsToFetch.coerceAtLeast(
+                    if (collection.id == CollectionCurator.HOT_NEW_MOVIES_ID) 3 else maxForumsToFetch
+                )
+            )
             rawItems = targetForums.map { fid ->
                 async(Dispatchers.IO) {
-                    runCatching { fetchReleasesFromForum(fid, base) }.getOrDefault(emptyList())
+                    runCatching { fetchReleasesFromForum(fid, base, currentYear) }.getOrDefault(emptyList())
                 }
             }.awaitAll().flatten()
         }
 
         rawItems.forEach(guestCatalog::add)
 
-        val curated = curateCollectionItems(
+        val curated = CollectionCurator.curateCollectionItems(
             items = rawItems,
             collectionId = collection.id,
-            currentYear = currentYear
+            referenceYear = currentYear
         )
 
         curated.map { applyCachedMeta(it) }
@@ -192,7 +195,7 @@ class RuTrackerRepository(
         trackerForums: String,
         currentYear: Int
     ): List<ReleaseItem> = coroutineScope {
-        val primaryYears = listOf(currentYear, currentYear - 1)
+        val primaryYears = CollectionCurator.primaryHotQueryYears(currentYear)
         val primaryResults = primaryYears.map { yr ->
             async(Dispatchers.IO) {
                 runCatching {
@@ -203,13 +206,12 @@ class RuTrackerRepository(
             }
         }.awaitAll().flatten()
 
-        val validPrimary = primaryResults.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 1 }
-        if (validPrimary.distinctBy { normalizeTitleKey(it.cleanTitle) }.size >= 16) {
+        if (!CollectionCurator.needsFallbackHotYear(primaryResults, currentYear)) {
             return@coroutineScope primaryResults
         }
 
         // Supplement with (currentYear - 2) if current year is still early or light on releases
-        val fallbackYear = currentYear - 2
+        val fallbackYear = CollectionCurator.fallbackHotQueryYear(currentYear)
         val extra = runCatching {
             val url = "$base/tracker.php?f=$trackerForums&nm=$fallbackYear&o=10&s=2"
             val html = networkManager.getHtml(url, referer = "$base/index.php")
@@ -230,71 +232,22 @@ class RuTrackerRepository(
         }.getOrDefault(emptyList())
     }
 
-    private fun curateCollectionItems(
-        items: List<ReleaseItem>,
-        collectionId: String,
-        currentYear: Int
-    ): List<ReleaseItem> {
-        val uniqueTopics = items.distinctBy { it.topicId }
-        val filtered = if (collectionId == "hot_new_movies") {
-            val strictRecent = uniqueTopics.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 2 }
-            when {
-                strictRecent.size >= 6 -> strictRecent
-                else -> uniqueTopics.filter { (it.year?.toIntOrNull() ?: 0) >= currentYear - 4 }
-                    .ifEmpty { uniqueTopics }
-            }
-        } else {
-            uniqueTopics
-        }
-
-        val sorted = if (collectionId == "hot_new_movies") {
-            filtered.sortedWith(
-                compareByDescending<ReleaseItem> { !isLegacyAviOrSdRelease(it) }
-                    .thenByDescending { (it.year?.toIntOrNull() ?: 0) >= currentYear - 1 }
-                    .thenByDescending { it.seeders }
-                    .thenByDescending { it.year?.toIntOrNull() ?: 0 }
-            )
-        } else {
-            filtered.sortedWith(
-                compareByDescending<ReleaseItem> { !isLegacyAviOrSdRelease(it) }
-                    .thenByDescending { it.seeders }
-            )
-        }
-
-        // Deduplicate multiple rips of the exact same movie so each card on a shelf is a distinct title
-        val distinctMovies = sorted.distinctBy { normalizeTitleKey(it.cleanTitle) }
-        return (if (distinctMovies.size >= 8) distinctMovies else sorted).take(36)
-    }
-
-    private fun normalizeTitleKey(title: String): String {
-        return title.lowercase()
-            .replace('ё', 'е')
-            .replace(Regex("""[^a-zа-я0-9]+"""), " ")
-            .trim()
-    }
-
-    private fun isLegacyAviOrSdRelease(item: ReleaseItem): Boolean {
-        val t = item.rawTitle.uppercase()
-        if (t.contains("1080P") || t.contains("2160P") || t.contains("720P") || t.contains("4K") || t.contains("UHD")) {
-            return false
-        }
-        return t.contains("XVID") || t.contains("DIVX") || t.contains("DVDRIP") ||
-            t.contains("DVD5") || t.contains("DVD9") ||
-            (t.contains("WEB-DLRIP") && !t.contains("AVC") && !t.contains("HEVC") && !t.contains("H.264") && !t.contains("H.265"))
-    }
-
     /**
      * Loads releases from any single RuTracker forum ID (viewforum.php?f=ID).
      */
     suspend fun loadForumSection(forumId: String): List<ReleaseItem> = withContext(Dispatchers.IO) {
-        val list = fetchReleasesFromForum(forumId, forumBase())
+        val list = fetchReleasesFromForum(forumId, forumBase(), CollectionCurator.resolveReferenceYear())
             .sortedByDescending { it.seeders }
             .map { applyCachedMeta(it) }
         list.forEach(guestCatalog::add)
         list
     }
 
-    private suspend fun fetchReleasesFromForum(forumId: String, base: String): List<ReleaseItem> {
+    private suspend fun fetchReleasesFromForum(
+        forumId: String,
+        base: String,
+        referenceYear: Int
+    ): List<ReleaseItem> {
         val url = "$base/viewforum.php?f=$forumId"
         val html = networkManager.getHtml(url, referer = "$base/index.php")
         val parsed = RuTrackerHtmlParser.parseForumPage(html, "$base/", forumId = forumId)
@@ -303,18 +256,12 @@ class RuTrackerRepository(
             return parsed.topics
         }
 
-        // Container board on index.php -> prioritize newest/HD child subforums (e.g. 2021-2026 before 1990s)
+        // Container board on index.php -> prioritize newest/HD child subforums dynamically
         if (parsed.childForums.isNotEmpty()) {
-            val prioritizedChildren = parsed.childForums.sortedByDescending { child ->
-                val t = child.title.lowercase()
-                when {
-                    t.contains("2026") || t.contains("2025") || t.contains("новинк") -> 100
-                    t.contains("2024") || t.contains("2023") || t.contains("2022") || t.contains("2021") -> 90
-                    t.contains("2020") || t.contains("2016") -> 70
-                    t.contains("hd") -> 50
-                    else -> 10
-                }
-            }
+            val prioritizedChildren = CollectionCurator.prioritizeChildForums(
+                childForums = parsed.childForums,
+                referenceYear = referenceYear
+            )
             return coroutineScope {
                 prioritizedChildren.take(2).map { child ->
                     async(Dispatchers.IO) {
