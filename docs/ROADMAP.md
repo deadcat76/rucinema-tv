@@ -9,8 +9,8 @@
 
 ## Следующие задачи
 
-- [№ 5 · автотесты D-Pad](https://github.com/deadcat76/rucinema-tv/issues/5) до изменения навигации.
-- [№ 6 · выделение компонентов MainViewModel](https://github.com/deadcat76/rucinema-tv/issues/6) отдельными небольшими PR.
-- [№ 7 · выбор серии](https://github.com/deadcat76/rucinema-tv/issues/7) с проверкой на длинном сезоне.
+- [№ 7 · выбор серии](https://github.com/deadcat76/rucinema-tv/issues/7) с проверкой на длинном сезоне и опорой на D-Pad автотесты (#5) и выделенные контроллеры (#6).
+
+Выполнено после 1.2.1: [№ 5 · автотесты D-Pad](https://github.com/deadcat76/rucinema-tv/issues/5) (PR № 11), [№ 6 · разделение MainViewModel](https://github.com/deadcat76/rucinema-tv/issues/6) (PR № 12, PR № 13, завершающий PR `AccountSettingsController`).
 
 После замеров № 2 определить узкое место запуска 4K. До сравнения на одинаковом устройстве и источнике не менять пороги буфера ради предполагаемого ускорения.

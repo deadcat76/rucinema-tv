@@ -12,11 +12,9 @@ import com.dlna.rucinema.data.model.ReleaseItem
 import com.dlna.rucinema.data.model.TopicDetails
 import com.dlna.rucinema.data.model.TorrentVideoFile
 import com.dlna.rucinema.data.parser.RuTrackerHtmlParser
-import com.dlna.rucinema.network.LoginResult
 import com.dlna.rucinema.remote.PhoneRemoteCommand
 import com.dlna.rucinema.remote.PhoneRemoteSession
 import com.dlna.rucinema.ui.screens.CollectionShelfState
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -210,6 +208,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefetchPoster = ruTrackerRepository::requestPosterPrefetch
     )
 
+    private val accountSettingsController = AccountSettingsController(
+        readState = {
+            val s = _uiState.value
+            AccountSettingsUiState(
+                browserOverlayUrl = s.browserOverlayUrl,
+                browserPrefillUsername = s.browserPrefillUsername,
+                browserAutoCloseOnLogin = s.browserAutoCloseOnLogin,
+                isLoggedIn = s.isLoggedIn,
+                isLoggingIn = s.isLoggingIn,
+                isRefreshingProfile = s.isRefreshingProfile,
+                settingsStatusBanner = s.settingsStatusBanner,
+                cacheSizeFormatted = s.cacheSizeFormatted
+            )
+        },
+        updateState = { transform ->
+            _uiState.update { state ->
+                val next = transform(
+                    AccountSettingsUiState(
+                        browserOverlayUrl = state.browserOverlayUrl,
+                        browserPrefillUsername = state.browserPrefillUsername,
+                        browserAutoCloseOnLogin = state.browserAutoCloseOnLogin,
+                        isLoggedIn = state.isLoggedIn,
+                        isLoggingIn = state.isLoggingIn,
+                        isRefreshingProfile = state.isRefreshingProfile,
+                        settingsStatusBanner = state.settingsStatusBanner,
+                        cacheSizeFormatted = state.cacheSizeFormatted
+                    )
+                )
+                state.copy(
+                    browserOverlayUrl = next.browserOverlayUrl,
+                    browserPrefillUsername = next.browserPrefillUsername,
+                    browserAutoCloseOnLogin = next.browserAutoCloseOnLogin,
+                    isLoggedIn = next.isLoggedIn,
+                    isLoggingIn = next.isLoggingIn,
+                    isRefreshingProfile = next.isRefreshingProfile,
+                    settingsStatusBanner = next.settingsStatusBanner,
+                    cacheSizeFormatted = next.cacheSizeFormatted
+                )
+            }
+        },
+        forumBaseUrl = { settingsRepository.settings.value.forumBaseUrl },
+        hasActiveSession = networkManager::hasActiveSession,
+        syncSessionFromWebView = networkManager::syncSessionFromWebView,
+        clearSession = networkManager::clearSession,
+        login = networkManager::login,
+        fetchAndCacheUserProfile = ruTrackerRepository::fetchAndCacheUserProfile,
+        updateSettings = settingsRepository::updateSettings,
+        checkTorrServerConnection = { streamCoordinator.torrServerClient.checkConnection() },
+        clearLocalCache = streamCoordinator::clearLocalCache,
+        getLocalCacheBytes = streamCoordinator::getLocalCacheBytes,
+        onReloadCatalog = ::loadCatalogFromRuTracker
+    )
+
     private var remoteJob: Job? = null
 
     init {
@@ -279,79 +330,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefillUsername: String = "",
         autoCloseOnLogin: Boolean = false
     ) {
-        val url = "${settingsRepository.settings.value.forumBaseUrl}/$targetPath"
-        _uiState.update {
-            it.copy(
-                browserOverlayUrl = url,
-                browserPrefillUsername = prefillUsername,
-                browserAutoCloseOnLogin = autoCloseOnLogin
-            )
-        }
+        accountSettingsController.openBrowserVerification(targetPath, prefillUsername, autoCloseOnLogin)
     }
 
     fun onBrowserLoggedInUserDetected(username: String) {
-        if (username.isNotBlank()) {
-            networkManager.syncSessionFromWebView()
-            settingsRepository.updateSettings { it.copy(rutrackerUsername = username) }
-            _uiState.update {
-                it.copy(
-                    isLoggedIn = true,
-                    settingsStatusBanner = "✓ Аккаунт $username закреплён в приложении"
-                )
-            }
-            refreshUserProfile(silent = true)
-        }
+        accountSettingsController.onBrowserLoggedInUserDetected(viewModelScope, username)
     }
 
     fun closeBrowserOverlay(reloadAfterClose: Boolean) {
-        val active = networkManager.hasActiveSession()
-        _uiState.update {
-            it.copy(
-                browserOverlayUrl = null,
-                isLoggedIn = active
-            )
-        }
-        if (active) {
-            refreshUserProfile(silent = true)
-        }
-        if (reloadAfterClose) {
-            loadCatalogFromRuTracker()
-        }
+        accountSettingsController.closeBrowserOverlay(viewModelScope, reloadAfterClose)
     }
 
     fun refreshUserProfile(silent: Boolean = false) {
-        if (!silent) {
-            _uiState.update {
-                it.copy(
-                    isRefreshingProfile = true,
-                    settingsStatusBanner = "Синхронизация профиля RuTracker..."
-                )
-            }
-        }
-        viewModelScope.launch {
-            runCatching { ruTrackerRepository.fetchAndCacheUserProfile() }
-                .onSuccess { profile ->
-                    if (profile != null) {
-                        _uiState.update {
-                            it.copy(
-                                isLoggedIn = true,
-                                isRefreshingProfile = false,
-                                settingsStatusBanner = if (silent) it.settingsStatusBanner else "✓ Статистика профиля ${profile.username} обновлена"
-                            )
-                        }
-                    } else {
-                        _uiState.update { it.copy(isRefreshingProfile = false) }
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            isRefreshingProfile = false,
-                            settingsStatusBanner = if (silent) it.settingsStatusBanner else "Не удалось обновить профиль: ${err.localizedMessage}"
-                        )
-                    }
-                }
-        }
+        accountSettingsController.refreshUserProfile(viewModelScope, silent)
     }
 
     fun loadCatalogFromRuTracker() {
@@ -422,124 +413,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
-        settingsRepository.updateSettings(transform)
-        _uiState.update { it.copy(isLoggedIn = networkManager.hasActiveSession()) }
+        accountSettingsController.updateAppSettings(transform)
     }
 
     fun loginToRuTracker(username: String, password: String) {
-        if (username.isBlank() || password.isBlank()) {
-            _uiState.update { it.copy(settingsStatusBanner = "Введите логин и пароль RuTracker") }
-            return
-        }
-        if (_uiState.value.isLoggingIn) return
-
-        settingsRepository.updateSettings { it.copy(rutrackerUsername = username) }
-        _uiState.update {
-            it.copy(
-                isLoggingIn = true,
-                settingsStatusBanner = "Выполняется вход на RuTracker для $username..."
-            )
-        }
-        viewModelScope.launch {
-            when (val res = networkManager.login(username, password)) {
-                is LoginResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isLoggingIn = false,
-                            isLoggedIn = true,
-                            settingsStatusBanner = "✓ Аккаунт ${res.username} закреплён! Загружаем статистику профиля..."
-                        )
-                    }
-                    refreshUserProfile(silent = true)
-                    loadCatalogFromRuTracker()
-                }
-                LoginResult.CloudflareBlocked -> {
-                    _uiState.update {
-                        it.copy(
-                            isLoggingIn = false,
-                            settingsStatusBanner = "Cloudflare запросил вход через браузер на этом VPN IP — введите пароль в открывшемся окне."
-                        )
-                    }
-                    openBrowserVerification(
-                        targetPath = "login.php",
-                        prefillUsername = username,
-                        autoCloseOnLogin = true
-                    )
-                }
-                LoginResult.CaptchaRequired -> {
-                    _uiState.update {
-                        it.copy(
-                            isLoggingIn = false,
-                            settingsStatusBanner = "RuTracker запросил CAPTCHA — завершите вход в открывшемся окне браузера."
-                        )
-                    }
-                    openBrowserVerification(
-                        targetPath = "login.php",
-                        prefillUsername = username,
-                        autoCloseOnLogin = true
-                    )
-                }
-                is LoginResult.Error -> {
-                    _uiState.update {
-                        it.copy(
-                            isLoggingIn = false,
-                            isLoggedIn = networkManager.hasActiveSession(),
-                            settingsStatusBanner = "Ошибка входа: ${res.message}"
-                        )
-                    }
-                }
-            }
-        }
+        accountSettingsController.loginToRuTracker(viewModelScope, username, password)
     }
 
     fun logoutRuTracker() {
-        networkManager.clearSession()
-        _uiState.update {
-            it.copy(
-                isLoggedIn = false,
-                settingsStatusBanner = "Вы вышли из аккаунта. Приложение работает в гостевом режиме."
-            )
-        }
+        accountSettingsController.logoutRuTracker()
     }
 
     fun testTorrServerConnection() {
-        _uiState.update { it.copy(settingsStatusBanner = "Проверяем подключение к TorrServer...") }
-        viewModelScope.launch {
-            streamCoordinator.torrServerClient.checkConnection()
-                .onSuccess { version ->
-                    _uiState.update {
-                        it.copy(settingsStatusBanner = "TorrServer успешно подключён ($version)")
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update {
-                        it.copy(settingsStatusBanner = "Не удалось связаться с TorrServer: ${err.localizedMessage}")
-                    }
-                }
-        }
+        accountSettingsController.testTorrServerConnection(viewModelScope)
     }
 
     fun clearTorrentCache() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val freed = streamCoordinator.clearLocalCache()
-            val mb = freed / (1024.0 * 1024.0)
-            refreshCacheSize()
-            _uiState.update {
-                it.copy(settingsStatusBanner = String.format("Кэш торрентов очищен (освобождено %.1f МБ)", mb))
-            }
-        }
+        accountSettingsController.clearTorrentCache(viewModelScope)
     }
 
     fun refreshCacheSize() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val bytes = streamCoordinator.getLocalCacheBytes()
-            val formatted = if (bytes >= 1024L * 1024L * 1024L) {
-                String.format("%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0))
-            } else {
-                String.format("%.0f МБ", bytes / (1024.0 * 1024.0))
-            }
-            _uiState.update { it.copy(cacheSizeFormatted = formatted) }
-        }
+        accountSettingsController.refreshCacheSize(viewModelScope)
     }
 
     fun shelvesForTab(tab: TvNavTab, allShelves: List<CollectionShelfState>): List<CollectionShelfState> {
