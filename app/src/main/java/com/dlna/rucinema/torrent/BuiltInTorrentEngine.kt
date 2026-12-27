@@ -270,8 +270,8 @@ class BuiltInTorrentEngine(
         currentVideoFiles = files
 
         when {
-            preferredFileIndex != null -> {
-                val target = files.firstOrNull { it.index == preferredFileIndex } ?: files.first()
+            preferredFileIndex != null && files.any { it.index == preferredFileIndex } -> {
+                val target = files.first { it.index == preferredFileIndex }
                 selectFileAndStream(target)
             }
             files.size == 1 -> {

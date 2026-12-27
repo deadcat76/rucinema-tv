@@ -161,8 +161,8 @@ class TorrentStreamCoordinator(
             activeTorrServerFiles = result.files
 
             when {
-                preferredFileIndex != null -> {
-                    val target = result.files.firstOrNull { it.index == preferredFileIndex } ?: result.files.first()
+                preferredFileIndex != null && result.files.any { it.index == preferredFileIndex } -> {
+                    val target = result.files.first { it.index == preferredFileIndex }
                     launchTorrServerFile(result.hash, target)
                 }
                 result.files.size == 1 -> {

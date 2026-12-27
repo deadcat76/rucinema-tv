@@ -5,6 +5,9 @@ import android.content.ContextWrapper
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dlna.rucinema.data.SettingsRepository
+import com.dlna.rucinema.data.continueWatching
+import com.dlna.rucinema.data.model.ReleaseItem
+import com.dlna.rucinema.data.model.TorrentVideoFile
 import com.dlna.rucinema.data.model.RuTrackerUserProfile
 import com.dlna.rucinema.torrent.ownedTorrentHandle
 import org.junit.Assert.*
@@ -18,6 +21,30 @@ import java.util.UUID
 
 class SessionRegressionTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun savedEpisodesSurviveReopeningAndContinueAtNextFile() {
+        val prefsName = "episodes_" + UUID.randomUUID()
+        val isolated = object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                context.getSharedPreferences(prefsName, mode)
+        }
+        try {
+            val store = SettingsRepository(isolated)
+            val show = ReleaseItem("123", "Тест", "Тест", isSeries = true)
+            val next = TorrentVideoFile(19, "E03.mkv", "S02/E03.mkv", 123, "Сезон 2 • Серия 03")
+            store.recordWatchProgress(show, 4, "E01", 32000, 120000)
+            store.recordWatchProgress(show, 9, "E02", 119000, 120000, next)
+            val restored = SettingsRepository(isolated).history.value
+            assertEquals(listOf(9, 4), restored.map { it.lastFileIndex })
+            val card = restored.continueWatching().single()
+            assertEquals(next.index, card.lastFileIndex)
+            assertEquals(next.episodeLabel, card.lastFileName)
+            assertEquals(0L, card.positionMs)
+        } finally {
+            context.deleteSharedPreferences(prefsName)
+        }
+    }
 
     @Test
     fun logoutRejectsLateProfileOnDiskAndAllowsNewAccount() {

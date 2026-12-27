@@ -137,7 +137,9 @@ data class WatchHistoryItem(
     val lastFileName: String = "",
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val updatedAtEpochMs: Long = System.currentTimeMillis()
+    val updatedAtEpochMs: Long = System.currentTimeMillis(),
+    val nextFileIndex: Int? = null,
+    val nextFileName: String = ""
 )
 
 data class ForumPageResult(

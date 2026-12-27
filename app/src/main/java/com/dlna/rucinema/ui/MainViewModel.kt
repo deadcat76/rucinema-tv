@@ -404,8 +404,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playbackController.openCurrentStreamInExternalPlayer(currentPositionMs)
     }
 
-    fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long) {
-        playbackController.savePlaybackProgress(file, positionMs, durationMs)
+    fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long, next: TorrentVideoFile?) {
+        playbackController.savePlaybackProgress(file, positionMs, durationMs, next)
     }
 
     fun exitPlayerAndStopStream() {

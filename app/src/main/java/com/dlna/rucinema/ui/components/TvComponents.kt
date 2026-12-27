@@ -379,7 +379,9 @@ fun TvPosterCard(
     width: Dp = 154.dp,
     height: Dp = 228.dp,
     shelfPadding: Dp = 0.dp,
-    subtitleOverride: String? = null
+    subtitleOverride: String? = null,
+    watchProgress: Float? = null,
+    episode: String? = null
 ) {
     val (origin, rememberOrigin) = rememberDetailsOrigin()
     val interactionSource = remember { MutableInteractionSource() }
@@ -416,6 +418,7 @@ fun TvPosterCard(
                 onClick = { rememberOrigin(); onClick(item) }
             )
             .padding(horizontal = shelfPadding)
+            .padding(bottom = if (watchProgress != null || episode != null) 14.dp else 0.dp)
     ) {
         Box(
             modifier = Modifier
@@ -511,7 +514,14 @@ fun TvPosterCard(
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
-                if (item.audioBadge != null) {
+                if (!episode.isNullOrBlank()) {
+                    Text(episode, color = Color.White, fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (watchProgress != null) {
+                    Spacer(Modifier.height(6.dp))
+                    WatchBar(watchProgress)
+                } else if (item.audioBadge != null) {
                     Text(
                         text = item.audioBadge,
                         color = CinemaColors.IceBlue,
@@ -521,7 +531,7 @@ fun TvPosterCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row(
+                if (watchProgress == null) Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically

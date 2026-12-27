@@ -1,6 +1,13 @@
 package com.dlna.rucinema.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.dlna.rucinema.data.fraction
+import com.dlna.rucinema.data.progressLabel
+import com.dlna.rucinema.ui.components.EpisodePicker
+import com.dlna.rucinema.ui.components.WatchBar
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -265,8 +272,19 @@ fun TopicDetailOverlay(
 
                 Spacer(Modifier.height(18.dp))
 
-                // Capsule Action Bar
+                if (historyEntry != null) {
+                    val label = if (effectiveItem.isSeries) historyEntry.lastFileName else ""
+                    Text(listOf(label, historyEntry.progressLabel()).filter { it.isNotBlank() }.joinToString("   •   "),
+                        color = CinemaColors.Gold, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    historyEntry.fraction?.let {
+                        Spacer(Modifier.height(7.dp))
+                        WatchBar(it)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
                 Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -286,8 +304,10 @@ fun TopicDetailOverlay(
                         val resumeIdx = historyEntry?.lastFileIndex
                         TvActionButton(
                             compact = true,
-                            text = if (historyEntry != null && historyEntry.positionMs > 30_000L) {
-                                "Продолжить просмотр"
+                            text = if (historyEntry != null && historyEntry.positionMs == 0L) {
+                                "Следующая серия"
+                            } else if (historyEntry != null) {
+                                "Продолжить"
                             } else if (effectiveItem.isSeries) {
                                 "Выбрать серию"
                             } else {
@@ -296,9 +316,12 @@ fun TopicDetailOverlay(
                             icon = Icons.Default.PlayArrow,
                             isPrimary = true,
                             modifier = Modifier.focusRequester(playFocusRequester),
-                            onClick = { onPlayBuiltIn(details, if (effectiveItem.isSeries) null else resumeIdx) }
+                            onClick = { onPlayBuiltIn(details, resumeIdx) }
                         )
 
+                        if (resumeIdx != null && (effectiveItem.isSeries || historyEntry.lastFileName.startsWith("Сезон "))) {
+                            TvActionButton(text = "Все серии", compact = true, onClick = { onPlayBuiltIn(details, null) })
+                        }
                         TvActionButton(
                             compact = true,
                             text = "Внешний плеер",
@@ -455,32 +478,51 @@ fun TopicDetailOverlay(
     }
 }
 
-@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TorrentLoadingAndEpisodesOverlay(
     sessionState: TorrentSessionState,
     lastWatchedFileIndex: Int?,
-    episodeProgress: Map<Int, Long>,
+    episodeProgress: Map<Int, WatchHistoryItem>,
     onSelectFile: (TorrentVideoFile) -> Unit,
     onCancel: () -> Unit
 ) {
     if (sessionState is TorrentSessionState.Idle || sessionState is TorrentSessionState.Ready) return
 
-    BackHandler(onBack = onCancel)
+    // The details screen traps focus inside its own group. Give the entire
+    // stream flow a separate window so background controls cannot receive keys.
+    Dialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
+    ) {
+        StreamDialogContent(sessionState, lastWatchedFileIndex, episodeProgress, onSelectFile, onCancel)
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun StreamDialogContent(
+    sessionState: TorrentSessionState,
+    lastWatchedFileIndex: Int?,
+    episodeProgress: Map<Int, WatchHistoryItem>,
+    onSelectFile: (TorrentVideoFile) -> Unit,
+    onCancel: () -> Unit
+) {
 
     val modalPrimaryFocus = remember(sessionState::class) { FocusRequester() }
-    LaunchedEffect(sessionState::class) {
-        runCatching { modalPrimaryFocus.requestFocus() }
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(sessionState::class, windowFocused) {
+        if (windowFocused && sessionState !is TorrentSessionState.AwaitingFileSelection) {
+            androidx.compose.runtime.withFrameNanos { }
+            modalPrimaryFocus.requestFocus()
+        }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.88f))
+            .focusProperties { exit = { FocusRequester.Cancel } }
             .focusGroup()
-            .focusProperties {
-                exit = { FocusRequester.Cancel }
-            }
             .padding(40.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -518,47 +560,12 @@ fun TorrentLoadingAndEpisodesOverlay(
             }
 
             is TorrentSessionState.AwaitingFileSelection -> {
-                val targetIndex = sessionState.files.indexOfFirst { it.index == lastWatchedFileIndex }
-                    .takeIf { it >= 0 } ?: 0
-                BentoCard(
-                    modifier = Modifier
-                        .width(760.dp)
-                        .fillMaxHeight(0.90f),
-                    title = "Выбор серии (${sessionState.files.size})",
-                    subtitle = "Загружается только выбранный файл — память приставки не тратится на весь сезон",
-                    accentColor = CinemaColors.Gold
-                ) {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 12.dp)
-                    ) {
-                        itemsIndexed(sessionState.files, key = { _, item -> item.index }) { idx, vf ->
-                            val isLastWatched = lastWatchedFileIndex == vf.index
-                            val label = buildString {
-                                episodeProgress[vf.index]?.let { ms ->
-                                    append("%d:%02d  •  ".format(ms / 60000, ms / 1000 % 60))
-                                }
-                                if (vf.episodeLabel != null) {
-                                    append(vf.episodeLabel).append("  •  ")
-                                }
-                                append(vf.name)
-                                append("  (${vf.formattedSize})")
-                                if (isLastWatched) append("  ★ Просмотрено последним")
-                            }
-                            TvActionButton(
-                                text = label,
-                                icon = Icons.Default.PlayArrow,
-                                isSelected = isLastWatched,
-                                onClick = { onSelectFile(vf) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .then(if (idx == targetIndex) Modifier.focusRequester(modalPrimaryFocus) else Modifier)
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    TvActionButton(text = "Закрыть", onClick = onCancel)
+                Column(Modifier.width(710.dp).fillMaxHeight().clip(RoundedCornerShape(24.dp))
+                    .background(CinemaColors.Surface).padding(22.dp)) {
+                    Text(sessionState.title, fontSize = 21.sp, fontWeight = FontWeight.Bold,
+                        color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(13.dp))
+                    EpisodePicker(sessionState.files, episodeProgress, lastWatchedFileIndex, false, onSelectFile)
                 }
             }
 

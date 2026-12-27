@@ -107,9 +107,28 @@ object EpisodeNameParser {
         "mkv", "mp4", "avi", "m4v", "ts", "m2ts", "webm", "mov", "mpg", "mpeg"
     )
 
-    private val sXeYRegex = Regex("""[Ss](\d{1,2})[.\s_-]*[Ee](\d{1,3})""")
-    private val epWordRegex = Regex("""(?:Серия|Episode|Ep\.?|Выпуск|Часть)\s*(\d{1,3})""", RegexOption.IGNORE_CASE)
-    private val leadingNumRegex = Regex("""(?:^|[/\\_\-\s\[])0*(\d{1,3})(?:[\s._\-)\]]|$)""")
+    data class Episode(val season: Int?, val number: Int) {
+        val label get() = (season?.let { "Сезон $it • " } ?: "") + "Серия " + number.toString().padStart(2, '0')
+    }
+
+    private val paired = Regex("""(?i)(?:s(\d{1,2})[. _-]*e|(?<!\d)(\d{1,2})[xх])(\d{1,3})(?!\d)""")
+    private val season = Regex("""(?i)(?:^|[^\p{L}\d])(?:сезон|season|s)[. _-]*(\d{1,2})(?!\d)|(?<!\d)(\d{1,2})[. _-]*сезон""")
+    private val episode = Regex("""(?i)(?:^|[^\p{L}\d])(?:серия|episode|ep|e|выпуск|часть)[. _-]*(\d{1,3})(?!\d)|(?<!\d)(\d{1,3})[. _-]*серия""")
+    private val leading = Regex("""^(\d{1,3})(?:[. _-]|$)""")
+
+    fun parseEpisode(path: String): Episode? {
+        val normalized = path.lowercase().replace('\\', '/')
+        val name = normalized.substringAfterLast('/')
+        paired.find(name)?.let {
+            return Episode((it.groups[1] ?: it.groups[2])!!.value.toInt(), it.groupValues[3].toInt())
+        }
+        fun MatchResult.number() = (groups[1] ?: groups[2])!!.value.toInt()
+        val seasonNo = normalized.split('/').asReversed().firstNotNullOfOrNull { season.find(it)?.number() }
+        val number = episode.find(name)?.number()
+            ?: (if (seasonNo != null) leading.find(name)?.groupValues?.get(1)?.toInt() else null)
+            ?: return null
+        return Episode(seasonNo, number)
+    }
 
     fun isVideoFile(fileName: String): Boolean {
         val ext = fileName.substringAfterLast('.', "").lowercase()
@@ -128,19 +147,7 @@ object EpisodeNameParser {
         }
     }
 
-    fun extractEpisodeLabel(pathOrName: String): String? {
-        val fileName = pathOrName.substringAfterLast('/').substringAfterLast('\\')
-        sXeYRegex.find(fileName)?.let { m ->
-            val s = m.groupValues[1].toIntOrNull() ?: 1
-            val e = m.groupValues[2].toIntOrNull() ?: 1
-            return String.format("Сезон %d • Серия %02d", s, e)
-        }
-        epWordRegex.find(fileName)?.let { m ->
-            val e = m.groupValues[1].toIntOrNull() ?: return null
-            return String.format("Серия %02d", e)
-        }
-        return null
-    }
+    fun extractEpisodeLabel(pathOrName: String): String? = parseEpisode(pathOrName)?.label
 
     /**
      * Filters non-sample video files and sorts episodes in natural numeric order (1, 2, ..., 10).
@@ -159,7 +166,12 @@ object EpisodeNameParser {
             videos
         }
 
-        return withoutSamples.sortedWith { a, b -> naturalCompare(a.relativePath, b.relativePath) }
+        val episodes = withoutSamples.associate { it.index to parseEpisode(it.relativePath) }
+        return withoutSamples.sortedWith(
+            compareBy<TorrentVideoFile> { episodes[it.index]?.season ?: Int.MAX_VALUE }
+                .thenBy { episodes[it.index]?.number ?: Int.MAX_VALUE }
+                .thenComparator { a, b -> naturalCompare(a.relativePath, b.relativePath) }
+        )
     }
 
     fun naturalCompare(a: String, b: String): Int {
