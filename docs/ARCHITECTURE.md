@@ -10,7 +10,7 @@
 | Настройки и история | data/SettingsRepository и PlaybackHistory. Ключ продолжения учитывает тему и индекс файла. Сохраняй совместимость существующих записей. |
 | Поток | torrent/TorrentStreamCoordinator, BuiltInTorrentEngine (libtorrent4j) или TorrServerClient. OpeningPlan вычисляет стартовые части, PieceBudget и StreamCache ограничивают хранение. |
 | Чтение видео | LocalTorrentHttpServer обслуживает HTTP Range. Переход на позицию требует доступных частей возле точки чтения. TorrentStreamService поддерживает фоновую работу. |
-| Плеер | player/CinemaPlayerScreen использует Media3 и FFmpeg. ExternalPlayerLauncher и ui/ExternalLaunchGate отвечают за внешний запуск. |
+| Плеер | player/CinemaPlayerScreen использует Media3 и FFmpeg. ui/PlaybackController, ExternalPlayerLauncher и ui/ExternalLaunchGate отвечают за запуск, передачу во внешний плеер и сохранение прогресса. |
 | Пульт | ui/screens/PhoneRemotePanel, remote/PhoneRemoteSession, RemoteConfigWebServer, RemoteAccess. При закрытии панели проверяй недействительность старой ссылки. |
 
 ## Особенности 1.2.1
