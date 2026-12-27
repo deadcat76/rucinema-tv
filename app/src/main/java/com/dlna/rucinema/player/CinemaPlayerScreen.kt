@@ -17,6 +17,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -118,7 +120,8 @@ fun CinemaPlayerScreen(
     onSwitchEpisode: (TorrentVideoFile) -> Unit,
     onOpenInExternalPlayer: (Long) -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
-    onExitPlayer: () -> Unit
+    onExitPlayer: () -> Unit,
+    episodeHistory: Map<Int, com.dlna.rucinema.data.model.WatchHistoryItem> = emptyMap()
 ) {
     val context = LocalContext.current
     val rootFocusRequester = remember { FocusRequester() }
@@ -300,6 +303,7 @@ fun CinemaPlayerScreen(
     LaunchedEffect(showOsd, activeSheet, playerError) {
         when {
             playerError != null -> runCatching { errorFocusRequester.requestFocus() }
+            activeSheet == PlayerSideSheet.EPISODES -> Unit
             activeSheet != PlayerSideSheet.NONE -> runCatching { sideSheetFocusRequester.requestFocus() }
             !showOsd -> {
                 returnFocus = playPauseFocusRequester
@@ -630,14 +634,21 @@ fun CinemaPlayerScreen(
 
                     Spacer(Modifier.height(12.dp))
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusProperties { up = timelineFocusRequester },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    // Separate playback and settings so episode controls cannot squeeze out Exit.
+                    val lastTransport = remember { FocusRequester() }
+                    val endOfRow = Modifier.focusRequester(lastTransport).focusProperties {
+                        right = sheetButtons.getValue(PlayerSideSheet.AUDIO)
+                    }
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.focusProperties { up = timelineFocusRequester }
+                                .horizontalScroll(rememberScrollState()).padding(horizontal = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             TvActionButton(
                                 text = if (isPlaying) "Пауза" else "Играть",
                                 icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -656,6 +667,7 @@ fun CinemaPlayerScreen(
                             )
                             TvActionButton(
                                 text = "+15с",
+                                modifier = if (nextEpisodeFile == null) endOfRow else Modifier,
                                 icon = Icons.Default.FastForward,
                                 compact = true,
                                 onClick = { seekRelative(+15_000L) }
@@ -663,6 +675,7 @@ fun CinemaPlayerScreen(
                             if (nextEpisodeFile != null) {
                                 TvActionButton(
                                     text = "След. серия",
+                                    modifier = endOfRow,
                                     icon = Icons.Default.SkipNext,
                                     compact = true,
                                     onClick = {
@@ -673,11 +686,15 @@ fun CinemaPlayerScreen(
                             }
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             TvActionButton(
                                 text = "Аудио (${audioTracks.size})",
                                 icon = Icons.Default.Audiotrack,
-                                modifier = Modifier.focusRequester(sheetButtons.getValue(PlayerSideSheet.AUDIO)),
+                                modifier = Modifier.focusRequester(sheetButtons.getValue(PlayerSideSheet.AUDIO))
+                                    .focusProperties { left = lastTransport },
                                 isSelected = activeSheet == PlayerSideSheet.AUDIO,
                                 compact = true,
                                 onClick = {
@@ -755,7 +772,7 @@ fun CinemaPlayerScreen(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(20.dp)
-                    .width(400.dp)
+                    .width(if (activeSheet == PlayerSideSheet.EPISODES) 520.dp else 400.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(24.dp))
                     .background(CinemaColors.Surface.copy(alpha = 0.96f))
@@ -870,26 +887,13 @@ fun CinemaPlayerScreen(
                         }
 
                         PlayerSideSheet.EPISODES -> {
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                                contentPadding = PaddingValues(bottom = 12.dp)
-                            ) {
-                                itemsIndexed(allFiles, key = { _, vf -> vf.index }) { idx, vf ->
-                                    val title = (vf.episodeLabel ?: vf.name) + " (${vf.formattedSize})"
-                                    TvActionButton(
-                                        text = title,
-                                        isSelected = vf.index == activeFile.index,
-                                        onClick = {
-                                            activeSheet = PlayerSideSheet.NONE
-                                            if (vf.index != activeFile.index) {
-                                                onSaveProgress(positionMs, durationMs)
-                                                onSwitchEpisode(vf)
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .then(if (idx == 0) Modifier.focusRequester(sideSheetFocusRequester) else Modifier)
-                                    )
+                            com.dlna.rucinema.ui.components.EpisodePicker(
+                                allFiles, episodeHistory, activeFile.index, playing = true
+                            ) { file ->
+                                activeSheet = PlayerSideSheet.NONE
+                                if (file.index != activeFile.index) {
+                                    onSaveProgress(positionMs, durationMs)
+                                    onSwitchEpisode(file)
                                 }
                             }
                         }

@@ -136,7 +136,8 @@ class SettingsRepository(context: Context) {
         fileIndex: Int,
         fileName: String,
         positionMs: Long,
-        durationMs: Long
+        durationMs: Long,
+        next: com.dlna.rucinema.data.model.TorrentVideoFile? = null
     ) {
         val trimmed = _history.value.record(
             WatchHistoryItem(
@@ -145,6 +146,8 @@ class SettingsRepository(context: Context) {
                 lastFileName = fileName,
                 positionMs = positionMs,
                 durationMs = durationMs,
+                nextFileIndex = next?.index,
+                nextFileName = next?.let { it.episodeLabel ?: it.name }.orEmpty(),
                 updatedAtEpochMs = System.currentTimeMillis()
             )
         )
@@ -234,7 +237,9 @@ class SettingsRepository(context: Context) {
                             lastFileName = obj.optString("lastFileName", ""),
                             positionMs = obj.optLong("positionMs", 0L),
                             durationMs = obj.optLong("durationMs", 0L),
-                            updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L)
+                            updatedAtEpochMs = obj.optLong("updatedAtEpochMs", 0L),
+                            nextFileIndex = obj.optInt("nextFileIndex", -1).takeIf { it >= 0 },
+                            nextFileName = obj.optString("nextFileName")
                         )
                     )
                 }
@@ -253,6 +258,8 @@ class SettingsRepository(context: Context) {
                     put("positionMs", item.positionMs)
                     put("durationMs", item.durationMs)
                     put("updatedAtEpochMs", item.updatedAtEpochMs)
+                    put("nextFileIndex", item.nextFileIndex)
+                    put("nextFileName", item.nextFileName)
                 }
             )
         }

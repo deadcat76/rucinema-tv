@@ -27,7 +27,14 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
+import com.dlna.rucinema.data.model.WatchHistoryItem
+import com.dlna.rucinema.torrent.TorrentSessionState
+import com.dlna.rucinema.ui.screens.TorrentLoadingAndEpisodesOverlay
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -129,7 +136,11 @@ class DpadNavigationTest {
     }
 
     @Composable
-    private fun CatalogTestHarness(shelves: List<CollectionShelfState>) {
+    private fun CatalogTestHarness(
+        shelves: List<CollectionShelfState>,
+        history: List<WatchHistoryItem> = emptyList(),
+        onQuickPlay: (ReleaseItem) -> Unit = {}
+    ) {
         var currentTab by remember { mutableStateOf(TvNavTab.HOME) }
         var selectedForDetails by remember { mutableStateOf<ReleaseItem?>(null) }
         val selectedTab = remember { FocusRequester() }
@@ -178,14 +189,14 @@ class DpadNavigationTest {
                             tabState.SaveableStateProvider(currentTab.name) {
                                 CinemaShelvesScreen(
                                     shelves = visibleShelves,
-                                    history = emptyList(),
+                                    history = history,
                                     errorMessage = null,
                                     isGlobalLoading = false,
                                     qualityFilter = null,
                                     onQualityFilterChange = null,
                                     onRequestPrefetch = {},
                                     onOpenDetails = { selectedForDetails = it },
-                                    onQuickPlay = {},
+                                    onQuickPlay = onQuickPlay,
                                     onRetry = {},
                                     onOpenBrowserVerify = {},
                                     onOpenSettings = {}
@@ -311,6 +322,123 @@ class DpadNavigationTest {
         composeRule.onNodeWithTag("poster_102").assertIsFocused()
     }
 
+    private fun capturePreview(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("previews") != "true") return
+        composeRule.waitForIdle()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val image = instrumentation.uiAutomation.takeScreenshot()
+        File(instrumentation.targetContext.cacheDir, "$name.png").outputStream().use {
+            image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }
+        image.recycle()
+    }
+
+    @Test
+    fun pickerOwnsDpadOverFocusedDetailsAndBackRestoresPlay() {
+        val show = ReleaseItem("demo", "Тест", "Тест", isSeries = true)
+        val details = TopicDetails(
+            release = show, posterUrl = null, screenshots = emptyList(),
+            description = "Описание", specs = emptyList(), magnetUri = null,
+            torrentDownloadUrl = null, infoHash = null
+        )
+        val files = (1..10).map {
+            val name = "S01E$it.mkv"
+            TorrentVideoFile(it, name, name, 1000)
+        }
+        var state by mutableStateOf<TorrentSessionState>(TorrentSessionState.Idle)
+        var selected: Int? = null
+        var backgroundActions = 0
+        setTvContent {
+            Box(Modifier.fillMaxSize()) {
+                TopicDetailOverlay(
+                    baseItem = show, details = details, isLoadingDetails = false,
+                    detailsError = null, isFavorite = false, historyEntry = null,
+                    onPlayBuiltIn = { _, _ ->
+                        backgroundActions++
+                        state = TorrentSessionState.ResolvingMetadata(show.cleanTitle, "Test")
+                    },
+                    onPlayExternal = { _, _ -> backgroundActions++ },
+                    onToggleFavorite = { backgroundActions++ }, onClose = { backgroundActions++ }
+                )
+                TorrentLoadingAndEpisodesOverlay(state, null, emptyMap(),
+                    { selected = it.index }, { state = TorrentSessionState.Idle })
+            }
+        }
+        waitForFocused(hasText("Выбрать серию"))
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        waitForFocused(hasText("Отмена"))
+        composeRule.runOnIdle { state = TorrentSessionState.AwaitingFileSelection(show.cleanTitle, files) }
+        waitForFocused(hasTestTag("episode_1"))
+        sendKey(KeyEvent.KEYCODE_DPAD_UP)
+        sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        sendKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        waitForFocused(hasTestTag("episode_2"))
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue(selected == 2)
+        sendKey(KeyEvent.KEYCODE_BACK)
+        waitUntilTextGone("Просмотрено  0 / 10")
+        waitForFocused(hasText("Выбрать серию"))
+        assertTrue(backgroundActions == 1)
+    }
+
+    @Test
+    fun seasonNavigationRestoresDeepEpisodeAndSwitchesByFileIndex() {
+        val show = ReleaseItem("demo", "Полярный круг", "Полярный круг", isSeries = true)
+        val files = (1..3).flatMap { season ->
+            (1..80).map { number ->
+                val name = "Polar.Circle.S%02dE%02d.1080p.mkv".format(season, number)
+                TorrentVideoFile(season * 100 + number, name, name, 1_850_000_000)
+            }
+        }
+        val progress = (201..242).associateWith {
+            WatchHistoryItem(show, it, positionMs = if (it == 242) 1040000 else 2700000, durationMs = 2700000)
+        }
+        var chosen: Int? = null
+        setTvContent {
+            TorrentLoadingAndEpisodesOverlay(
+                TorrentSessionState.AwaitingFileSelection(show.cleanTitle, files),
+                242, progress, { chosen = it.index }, {}
+            )
+        }
+        waitForFocused(hasTestTag("episode_242"))
+        waitForText("17:20 из 45:00")
+        waitForText("Просмотрено  41 / 80")
+        sendKey(KeyEvent.KEYCODE_DPAD_UP)
+        waitForFocused(hasTestTag("episode_241"))
+        capturePreview("episodes")
+        sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        waitForFocused(hasTestTag("episode_301"))
+        repeat(8) { sendKey(KeyEvent.KEYCODE_DPAD_DOWN) }
+        waitForFocused(hasTestTag("episode_309"))
+        sendKey(KeyEvent.KEYCODE_DPAD_LEFT)
+        waitForFocused(hasTestTag("episode_241"))
+        sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        waitForFocused(hasTestTag("episode_309"))
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue(chosen == 309)
+    }
+
+    @Test
+    fun continueShelfStartsSelectedTitleEvenWhenCatalogIsOffline() {
+        val titles = listOf("Полярный круг", "По ту сторону", "Пятый причал", "Тихая долина", "Линия ветра")
+        val entries = (1..5).map {
+            val show = ReleaseItem("s$it", titles[it - 1], titles[it - 1], isSeries = true)
+            WatchHistoryItem(show, it, "Сезон 1 • Серия 0$it", 420000L * it, 2700000)
+        }
+        var chosen: String? = null
+        setTvContent { CatalogTestHarness(emptyList(), entries) { chosen = it.topicId } }
+        waitForFocused(hasText("Главная"))
+        sendKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        // Spatial focus enters the row below the active tab. Move to its leading edge.
+        repeat(5) { sendKey(KeyEvent.KEYCODE_DPAD_LEFT) }
+        waitForFocused(hasTestTag("poster_s1"))
+        sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        waitForFocused(hasTestTag("poster_s2"))
+        capturePreview("continue")
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertTrue(chosen == "s2")
+    }
+
     @Test
     fun playerPauseSeekSideMenuAndExitViaDpad() {
         val wavFile = createSilentWavFile(durationSeconds = 120)
@@ -398,6 +526,27 @@ class DpadNavigationTest {
             waitUntilTextGone("Отключить субтитры")
             assertTrue("Back from side sheet must not exit player", !exitCalled)
             waitForFocused(hasText("Субтитры"))
+
+            sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            waitForFocused(hasText("Серии (2)"))
+            sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+            waitForFocused(hasTestTag("episode_0"))
+            sendKey(KeyEvent.KEYCODE_DPAD_DOWN)
+            waitForFocused(hasTestTag("episode_1"))
+            sendKey(KeyEvent.KEYCODE_BACK)
+            waitForFocused(hasText("Серии (2)"))
+
+            // Both trailing buttons must fit even when "След. серия" is present.
+            for (label in listOf("Vimu/VLC", "Выход")) {
+                composeRule.onNodeWithText(label).assertIsDisplayed().assertWidthIsAtLeast(80.dp)
+            }
+            repeat(2) { sendKey(KeyEvent.KEYCODE_DPAD_RIGHT) }
+            waitForFocused(hasText("Vimu/VLC"))
+            sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            waitForFocused(hasText("Выход"))
+            capturePreview("player-controls")
+            sendKey(KeyEvent.KEYCODE_DPAD_LEFT)
+            waitForFocused(hasText("Vimu/VLC"))
 
             // 5. Back hides OSD without exiting; D-Pad OK while OSD hidden toggles pause and shows OSD.
             sendKey(KeyEvent.KEYCODE_BACK)

@@ -81,7 +81,7 @@ class PlaybackControllerTest {
             },
             selectEpisodeOrFile = { selectedEpisodes.add(it) },
             stopStream = { stopCount++ },
-            recordWatchProgress = { rel, fileIndex, fileName, posMs, durMs ->
+            recordWatchProgress = { rel, fileIndex, fileName, posMs, durMs, _ ->
                 recordedProgress.add(RecordedProgress(rel.topicId, fileIndex, fileName, posMs, durMs))
             },
             loadTopicDetails = { id, fallback -> detailsLoader(id, fallback) },
@@ -321,5 +321,14 @@ class PlaybackControllerTest {
             assertTrue(h.fallbackDetailsOpened.isEmpty())
             assertEquals(if (direct) 1 else 0, h.startedStreams.size)
         }
+    }
+
+    @Test
+    fun quickPlayTargetsExactSavedEpisode() = runTest {
+        val saved = WatchHistoryItem(seriesRelease, 42, positionMs = 45000, durationMs = 120000)
+        val harness = Harness(initialHistory = listOf(saved)) { _, _ -> topicDetails }
+        harness.controller.quickPlayFromHero(this, seriesRelease)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(seriesRelease.topicId to 42), harness.startedStreams)
     }
 }

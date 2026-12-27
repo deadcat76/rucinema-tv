@@ -9,7 +9,7 @@
 
 ## Следующие задачи
 
-- [№ 7 · выбор серии](https://github.com/deadcat76/rucinema-tv/issues/7) с проверкой на длинном сезоне и опорой на D-Pad автотесты (#5) и выделенные контроллеры (#6).
+- [№ 7 · выбор серии](https://github.com/deadcat76/rucinema-tv/issues/7) — реализация и автотесты в ветке release/1.3.0. Осталось проверить переключение сезонов с физического пульта на реальной раздаче.
 
 Выполнено после 1.2.1: [№ 5 · автотесты D-Pad](https://github.com/deadcat76/rucinema-tv/issues/5) (PR № 11), [№ 6 · разделение MainViewModel](https://github.com/deadcat76/rucinema-tv/issues/6) (PR № 12, PR № 13, завершающий PR `AccountSettingsController`).
 

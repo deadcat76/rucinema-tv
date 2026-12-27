@@ -1,5 +1,7 @@
 package com.dlna.rucinema.ui
 
+import com.dlna.rucinema.data.continueWatching
+import com.dlna.rucinema.data.resumePosition
 import com.dlna.rucinema.data.model.AppSettings
 import com.dlna.rucinema.data.model.PlayerPreference
 import com.dlna.rucinema.data.model.ReleaseItem
@@ -48,7 +50,8 @@ internal class PlaybackController(
         fileIndex: Int,
         fileName: String,
         positionMs: Long,
-        durationMs: Long
+        durationMs: Long,
+        next: TorrentVideoFile?
     ) -> Unit,
     private val loadTopicDetails: suspend (topicId: String, fallback: ReleaseItem) -> TopicDetails,
     private val onFallbackOpenDetails: (ReleaseItem) -> Unit,
@@ -70,7 +73,7 @@ internal class PlaybackController(
                     val resumeMs = state.activePlayingRelease?.let { rel ->
                         history.value
                             .firstOrNull { it.release.topicId == rel.topicId && it.lastFileIndex == session.file.index }
-                            ?.positionMs ?: 0L
+                            ?.resumePosition() ?: 0L
                     } ?: 0L
 
                     _externalPlayerEvents.tryEmit(
@@ -101,7 +104,8 @@ internal class PlaybackController(
             if (!isActive) return@launch
             quickPlayJob = null
             if (details != null) {
-                startPlaybackFromDetails(details, useBuiltInPlayer = useBuiltIn, preferredFileIndex = null)
+                val target = history.value.continueWatching().firstOrNull { it.release.topicId == item.topicId }
+                startPlaybackFromDetails(details, useBuiltInPlayer = useBuiltIn, preferredFileIndex = target?.lastFileIndex)
             } else {
                 onFallbackOpenDetails(item)
             }
@@ -181,15 +185,16 @@ internal class PlaybackController(
         }
     }
 
-    fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long) {
-        if (durationMs <= 0L && positionMs <= 10_000L) return
+    fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long, next: TorrentVideoFile? = null) {
+        if (positionMs <= 10_000L) return
         val release = readPlaybackState().activePlayingRelease ?: return
         recordWatchProgress(
             release,
             file.index,
             file.episodeLabel ?: file.name,
             positionMs,
-            durationMs
+            durationMs,
+            next?.takeIf { release.isSeries || (file.episodeLabel != null && it.episodeLabel != null) }
         )
     }
 

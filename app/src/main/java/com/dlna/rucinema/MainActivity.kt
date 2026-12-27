@@ -1,5 +1,6 @@
 package com.dlna.rucinema
 
+import com.dlna.rucinema.data.continueWatching
 import com.dlna.rucinema.data.recentReleases
 import com.dlna.rucinema.data.resumePosition
 import android.os.Bundle
@@ -104,6 +105,10 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
     val favorites by viewModel.settingsRepository.favorites.collectAsState()
     val progress by viewModel.settingsRepository.history.collectAsState()
     val history = androidx.compose.runtime.remember(progress) { progress.recentReleases() }
+    val continuing = remember(progress) { progress.continueWatching() }
+    val episodeHistory = remember(progress, uiState.activePlayingRelease?.topicId) {
+        progress.filter { it.release.topicId == uiState.activePlayingRelease?.topicId }.associateBy { it.lastFileIndex }
+    }
     val userProfile by viewModel.settingsRepository.userProfile.collectAsState()
     val torrentState by viewModel.streamCoordinator.state.collectAsState()
 
@@ -123,6 +128,10 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
     val tabState = rememberSaveableStateHolder()
     val readyState = torrentState as? TorrentSessionState.Ready
     if (uiState.isPlayerFullscreenOpen && readyState != null) {
+        val next = remember(readyState.allFiles, readyState.file.index) {
+            val current = readyState.allFiles.indexOfFirst { it.index == readyState.file.index }
+            if (current < 0) null else readyState.allFiles.getOrNull(current + 1)
+        }
         val resumeMs = uiState.activePlayingRelease?.let { rel ->
             progress.firstOrNull {
                 it.release.topicId == rel.topicId && it.lastFileIndex == readyState.file.index
@@ -135,12 +144,13 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
                 streamUrl = readyState.streamUrl,
                 activeFile = readyState.file,
                 allFiles = readyState.allFiles,
+                episodeHistory = episodeHistory,
                 liveStats = readyState.stats,
                 initialPositionMs = resumeMs,
                 onSwitchEpisode = { nextFile -> viewModel.selectEpisodeToPlay(nextFile) },
                 onOpenInExternalPlayer = { posMs -> viewModel.openCurrentStreamInExternalPlayer(posMs) },
                 onSaveProgress = { posMs, durMs ->
-                    viewModel.savePlaybackProgress(readyState.file, posMs, durMs)
+                    viewModel.savePlaybackProgress(readyState.file, posMs, durMs, next)
                 },
                 onExitPlayer = { viewModel.exitPlayerAndStopStream() }
             )
@@ -183,7 +193,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
                             TvNavTab.HOME -> {
                                 CinemaShelvesScreen(
                                     shelves = uiState.shelves,
-                                    history = history,
+                                    history = continuing,
                                     errorMessage = uiState.catalogError,
                                     isGlobalLoading = uiState.isGlobalLoading,
                                     qualityFilter = null,
@@ -200,7 +210,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
                             TvNavTab.MOVIES, TvNavTab.SERIES -> {
                                 CinemaShelvesScreen(
                                     shelves = viewModel.shelvesForTab(uiState.currentTab, uiState.shelves),
-                                    history = emptyList(),
+                                    history = continuing.filter { it.release.isSeries == (uiState.currentTab == TvNavTab.SERIES) },
                                     errorMessage = uiState.catalogError,
                                     isGlobalLoading = uiState.isGlobalLoading,
                                     qualityFilter = uiState.qualityFilter,
@@ -289,7 +299,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
         val detailItem = uiState.selectedReleaseForDetails
         if (detailItem != null) {
             val isFav = favorites.any { it.topicId == detailItem.topicId }
-            val hist = history.firstOrNull { it.release.topicId == detailItem.topicId }
+            val hist = continuing.firstOrNull { it.release.topicId == detailItem.topicId }
 
             TopicDetailOverlay(
                 baseItem = detailItem,
@@ -316,8 +326,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
         TorrentLoadingAndEpisodesOverlay(
             sessionState = torrentState,
             lastWatchedFileIndex = lastWatchedFileIdx,
-            episodeProgress = progress.filter { it.release.topicId == uiState.activePlayingRelease?.topicId }
-                .associate { it.lastFileIndex to it.positionMs },
+            episodeProgress = episodeHistory,
             onSelectFile = { vf -> viewModel.selectEpisodeToPlay(vf) },
             onCancel = { viewModel.exitPlayerAndStopStream() }
         )

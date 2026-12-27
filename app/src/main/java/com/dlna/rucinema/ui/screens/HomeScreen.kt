@@ -1,5 +1,7 @@
 package com.dlna.rucinema.ui.screens
 
+import com.dlna.rucinema.data.fraction
+import com.dlna.rucinema.data.progressLabel
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -98,7 +100,7 @@ fun CinemaShelvesScreen(
         }
     }
     val allShelvesDoneAndEmpty = !isGlobalLoading && shelves.all { it.items.isEmpty() && !it.isLoading }
-    if ((errorMessage != null && shelves.all { it.items.isEmpty() && !it.isLoading }) || allShelvesDoneAndEmpty) {
+    if ((history.isEmpty() || qualityFilter != null) && ((errorMessage != null && shelves.all { it.items.isEmpty() && !it.isLoading }) || allShelvesDoneAndEmpty)) {
         val displayError = errorMessage
             ?: "Разделы форума вернули пустой список раздач. Возможно, требуется проверка браузера Cloudflare или настройка прокси."
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -158,6 +160,7 @@ fun CinemaShelvesScreen(
             if (hero != null) {
                 HeroSpotlightBanner(
                     item = hero,
+                    resume = history.firstOrNull { it.release.topicId == hero.topicId },
                     onPlayClick = { onQuickPlay(hero) },
                     onDetailsClick = { onOpenDetails(hero) }
                 )
@@ -200,7 +203,7 @@ fun CinemaShelvesScreen(
                 Column {
                     ModernShelfHeader(
                         title = "Продолжить просмотр",
-                        subtitle = "Возврат к последнему моменту фильма или серии",
+                        subtitle = "Нажмите OK, чтобы продолжить",
                         count = history.size,
                         accentColor = CinemaColors.Crimson
                     )
@@ -210,23 +213,31 @@ fun CinemaShelvesScreen(
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(history, key = { "hist_${it.release.topicId}" }) { h ->
-                            val resumeMin = (h.positionMs / 60000L).toInt()
-                            val label = buildString {
-                                if (h.lastFileName.isNotBlank() && h.release.isSeries) {
-                                    append(h.lastFileName.take(18)).append(" • ")
-                                }
-                                if (resumeMin > 0) append("с $resumeMin мин.") else append("Недавно")
+                            val label = when {
+                                h.positionMs == 0L -> "Следующая серия"
+                                else -> h.progressLabel()
                             }
                             TvPosterCard(
                                 shelfPadding = 6.dp,
                                 item = h.release,
                                 onFocused = onItemFocused,
                                 onRequestPrefetch = onRequestPrefetch,
-                                onClick = onOpenDetails,
-                                subtitleOverride = label
+                                onClick = onQuickPlay,
+                                subtitleOverride = label,
+                                watchProgress = h.fraction,
+                                episode = h.lastFileName.takeIf { h.release.isSeries || it.startsWith("Сезон ") || it.startsWith("Серия ") }
                             )
                         }
                     }
+                }
+            }
+        }
+
+        if (allShelvesDoneAndEmpty) {
+            item(key = "catalog_retry") {
+                Row(Modifier.padding(horizontal = 32.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvActionButton(text = "Обновить каталог", icon = Icons.Default.Refresh, onClick = onRetry)
+                    TvActionButton(text = "Открыть в браузере", icon = Icons.Default.Language, onClick = onOpenBrowserVerify)
                 }
             }
         }
@@ -371,6 +382,7 @@ private fun ShimmerHeroPlaceholder() {
 @Composable
 private fun HeroSpotlightBanner(
     item: ReleaseItem,
+    resume: WatchHistoryItem?,
     onPlayClick: () -> Unit,
     onDetailsClick: () -> Unit
 ) {
@@ -524,7 +536,11 @@ private fun HeroSpotlightBanner(
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TvActionButton(
-                    text = "Смотреть поток",
+                    text = when (resume?.positionMs) {
+                        null -> "Смотреть поток"
+                        0L -> "Следующая серия"
+                        else -> "Продолжить"
+                    },
                     icon = Icons.Default.PlayArrow,
                     isPrimary = true,
                     onClick = onPlayClick
@@ -849,8 +865,12 @@ fun FavoritesScreen(
                 contentPadding = PaddingValues(bottom = 36.dp)
             ) {
                 items(list, key = { it.topicId }) { item ->
+                    val entry = if (showHistoryTab) history.firstOrNull { it.release.topicId == item.topicId } else null
                     TvPosterCard(
                         item = item,
+                        watchProgress = entry?.fraction,
+                        episode = entry?.lastFileName?.takeIf { item.isSeries },
+                        subtitleOverride = entry?.progressLabel(),
                         onRequestPrefetch = onRequestPrefetch,
                         onClick = onOpenDetails
                     )
