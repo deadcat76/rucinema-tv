@@ -292,4 +292,34 @@ class PlaybackControllerTest {
         assertEquals(1, harness.stopCount)
         assertEquals(1, harness.cacheDirtyCount)
     }
+
+    @Test
+    fun latestQuickPlayWins() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val h = Harness { id, item ->
+            if (id == "A") gate.await()
+            topicDetails.copy(release = item)
+        }
+        h.controller.quickPlayFromHero(this, seriesRelease.copy(topicId = "A"))
+        testScheduler.runCurrent()
+        h.controller.quickPlayFromHero(this, seriesRelease.copy(topicId = "B"))
+        testScheduler.runCurrent()
+        gate.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf("B"), h.startedStreams.map { it.first })
+    }
+    @Test
+    fun exitOrDirectPlayCancelsPendingHeroWithoutOpeningFallback() = runTest {
+        for (direct in listOf(false, true)) {
+            val h = Harness { _, _ -> kotlinx.coroutines.awaitCancellation() }
+            val pending = h.controller.quickPlayFromHero(this, seriesRelease)
+            testScheduler.runCurrent()
+            if (direct) h.controller.playDirectMagnet("B", "magnet:?xt=test")
+            else h.controller.exitPlayerAndStopStream()
+            testScheduler.runCurrent()
+            assertTrue(pending.isCancelled)
+            assertTrue(h.fallbackDetailsOpened.isEmpty())
+            assertEquals(if (direct) 1 else 0, h.startedStreams.size)
+        }
+    }
 }

@@ -19,6 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.ensureActive
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.FileStorage
@@ -40,6 +43,14 @@ import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+
+// Equal info hashes identify the torrent, not the episode's cache generation.
+// libtorrent may return a canonicalized Android path. Each stream directory
+// has a unique UUID, so compare its leaf even across storage aliases.
+internal fun <H> ownedTorrentHandle(folder: File?, handle: H?, savePath: (H) -> String): H? {
+    if (folder == null || handle == null || !folder.name.startsWith("stream_")) return null
+    return handle.takeIf { runCatching { File(savePath(it)).name == folder.name }.getOrDefault(false) }
+}
 
 class BuiltInTorrentEngine(
     context: Context,
@@ -85,6 +96,8 @@ class BuiltInTorrentEngine(
     private var currentTitle: String = ""
 
     private val sessionLock = Any()
+    // Serialize file changes without waiting behind a blocking magnet metadata fetch.
+    private val fileSwitch = Mutex()
     private val sessionOperationToken = AtomicLong(0L)
     private val errorTracker = TorrentSessionErrorTracker<TorrentHandle>()
     @Volatile private var activeWindow: DownloadWindow? = null
@@ -202,6 +215,9 @@ class BuiltInTorrentEngine(
         }
     }
 
+    private fun findOwned(hash: Sha1Hash, folder: File?): TorrentHandle? =
+        ownedTorrentHandle(folder, sessionManager.find(hash)?.takeIf { it.isValid }) { it.savePath() }
+
     private suspend fun isCurrentOperation(token: Long): Boolean {
         return sessionOperationToken.get() == token && currentCoroutineContext().isActive
     }
@@ -214,9 +230,13 @@ class BuiltInTorrentEngine(
         refererUrl: String?,
         preferredFileIndex: Int? = null
     ) = withContext(Dispatchers.IO) {
-        val token = resetActiveSession(cleanFiles = settingsRepository.settings.value.deleteCacheOnExit)
-        enforceStorageBudget()
-        ensureSessionStarted()
+        val token = fileSwitch.withLock {
+            ensureActive()
+            val id = resetActiveSession(cleanFiles = settingsRepository.settings.value.deleteCacheOnExit)
+            enforceStorageBudget()
+            ensureSessionStarted()
+            id
+        }
         if (!isCurrentOperation(token)) return@withContext
 
         currentTopicId = topicId
@@ -266,16 +286,23 @@ class BuiltInTorrentEngine(
         }
     }
 
-    suspend fun selectFileAndStream(videoFile: TorrentVideoFile) = withContext(Dispatchers.IO) {
+    suspend fun selectFileAndStream(videoFile: TorrentVideoFile) = fileSwitch.withLock {
+        startFile(videoFile)
+    }
+
+    private suspend fun startFile(videoFile: TorrentVideoFile) = withContext(Dispatchers.IO) {
+        ensureActive()
         val ti = currentTorrentInfo ?: run {
             _state.value = TorrentSessionState.Error("Сессия торрента устарела. Откройте раздачу заново.")
             return@withContext
         }
 
-        val token = sessionOperationToken.incrementAndGet()
+        val token: Long
         val previousHash: Sha1Hash?
         val previousSaveDir: File?
         synchronized(sessionLock) {
+            if (!isActive || currentTorrentInfo !== ti) return@withContext
+            token = sessionOperationToken.incrementAndGet()
             activeWindow = null
             monitorJob?.cancel()
             monitorJob = null
@@ -288,10 +315,9 @@ class BuiltInTorrentEngine(
 
         // Remove previous handle if switching episodes so we can strictly isolate storage to ONLY this episode
         previousHash?.let { hash ->
-            sessionManager.find(hash)?.let { existing ->
-                if (existing.isValid) {
-                    sessionManager.remove(existing)
-                }
+            synchronized(sessionLock) {
+                if (sessionOperationToken.get() != token) return@withContext
+                findOwned(hash, previousSaveDir)?.let { sessionManager.remove(it) }
             }
             for (attempt in 1..50) {
                 if (!isCurrentOperation(token)) return@withContext
@@ -315,7 +341,7 @@ class BuiltInTorrentEngine(
         }
         val sessionFolder = File(rootCacheDir, "stream_${UUID.randomUUID()}").apply { mkdirs() }
         synchronized(sessionLock) {
-            if (sessionOperationToken.get() != token) {
+            if (!isActive || sessionOperationToken.get() != token) {
                 runCatching { sessionFolder.deleteRecursively() }
                 return@withContext
             }
@@ -328,28 +354,26 @@ class BuiltInTorrentEngine(
             priorities[videoFile.index] = Priority.TOP_PRIORITY
         }
 
-        sessionManager.download(
-            ti,
-            sessionFolder,
-            null,
-            priorities,
-            null,
-            torrent_flags_t()
-        )
-
         val hash = ti.infoHashes().best
-        currentInfoHash = hash
+        synchronized(sessionLock) {
+            if (!isActive || sessionOperationToken.get() != token) {
+                sessionFolder.deleteRecursively()
+                return@withContext
+            }
+            sessionManager.download(ti, sessionFolder, null, priorities, null, torrent_flags_t())
+            currentInfoHash = hash
+        }
 
         var handle: TorrentHandle? = null
         for (attempt in 1..60) {
             if (!isCurrentOperation(token)) {
                 runCatching {
-                    sessionManager.find(hash)?.takeIf { it.isValid }?.let { sessionManager.remove(it) }
+                    findOwned(hash, sessionFolder)?.let { sessionManager.remove(it) }
                 }
                 runCatching { sessionFolder.deleteRecursively() }
                 return@withContext
             }
-            handle = sessionManager.find(hash)
+            handle = findOwned(hash, sessionFolder)
             if (handle?.isValid == true) break
             delay(50)
         }
@@ -417,7 +441,7 @@ class BuiltInTorrentEngine(
         }
 
         val activated = synchronized(sessionLock) {
-            if (sessionOperationToken.get() != token) {
+            if (!isActive || sessionOperationToken.get() != token) {
                 false
             } else {
                 window.generationId = errorTracker.activate(
@@ -573,7 +597,7 @@ class BuiltInTorrentEngine(
                 next
             }
             for (attempt in 1..50) {
-                val next = sessionManager.find(hash)
+                val next = findOwned(hash, nextDir)
                 if (next != null && next.isValid) {
                     if (activeWindow !== this) {
                         runCatching { sessionManager.remove(next) }
@@ -631,7 +655,9 @@ class BuiltInTorrentEngine(
             val requiredOpeningPieces = (checkEnd - firstPiece + 1).coerceAtLeast(1)
 
             while (isActive && activeWindow === window) {
-                val h = sessionManager.find(hash)
+                val h = synchronized(sessionLock) {
+                    if (activeWindow === window) sessionManager.find(hash) else null
+                }
                 if (h == null || !h.isValid) break
 
                 val errorState = errorTracker.snapshot(window.generationId)
@@ -733,8 +759,8 @@ class BuiltInTorrentEngine(
                 )
 
 
-                if (isReady) {
-                    _state.value = TorrentSessionState.Ready(
+                val nextState = if (isReady) {
+                    TorrentSessionState.Ready(
                         title = currentTitle,
                         file = videoFile,
                         allFiles = currentVideoFiles,
@@ -742,7 +768,7 @@ class BuiltInTorrentEngine(
                         stats = liveStats
                     )
                 } else {
-                    _state.value = TorrentSessionState.Buffering(
+                    TorrentSessionState.Buffering(
                         title = currentTitle,
                         file = videoFile,
                         streamUrl = streamUrl,
@@ -750,6 +776,9 @@ class BuiltInTorrentEngine(
                     )
                 }
 
+                synchronized(sessionLock) {
+                    if (activeWindow === window && isActive) _state.value = nextState
+                }
                 delay(if (isReady) 1000L else 300L)
             }
         }
@@ -831,31 +860,29 @@ class BuiltInTorrentEngine(
     }
 
     private fun resetActiveSession(cleanFiles: Boolean): Long {
-        val token = sessionOperationToken.incrementAndGet()
+        val token: Long
+        val oldFolder: File?
         synchronized(sessionLock) {
+            token = sessionOperationToken.incrementAndGet()
             activeWindow = null
             monitorJob?.cancel()
             monitorJob = null
             errorTracker.deactivate()
-        }
-        localHttpServer.clearStream()
-
-        currentInfoHash?.let { hash ->
-            runCatching {
-                if (sessionManager.isRunning) {
-                    sessionManager.find(hash)?.let { h ->
-                        if (h.isValid) sessionManager.remove(h)
+            localHttpServer.clearStream()
+            oldFolder = currentSaveDir
+            currentInfoHash?.let { hash ->
+                runCatching {
+                    if (sessionManager.isRunning) {
+                        findOwned(hash, oldFolder)?.let { sessionManager.remove(it) }
                     }
                 }
             }
-        }
-        currentInfoHash = null
-
-        if (cleanFiles) {
-            runCatching { currentSaveDir?.deleteRecursively() }
+            currentInfoHash = null
             currentSaveDir = null
+            currentTorrentInfo = null
+            _state.value = TorrentSessionState.Idle
         }
-        _state.value = TorrentSessionState.Idle
+        if (cleanFiles) runCatching { oldFolder?.deleteRecursively() }
         return token
     }
 

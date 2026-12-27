@@ -184,4 +184,17 @@ class AccountSettingsControllerTest {
         assertTrue(harness.state.value.cacheSizeFormatted.contains("0 МБ"))
         assertTrue(harness.state.value.settingsStatusBanner!!.contains("Кэш торрентов очищен"))
     }
-}
+
+    @Test
+    fun lateProfileCannotRestoreLoggedOutState() = runTest {
+        val h = Harness(StandardTestDispatcher(testScheduler))
+        val gate = CompletableDeferred<RuTrackerUserProfile>()
+        h.activeSession = true
+        h.profileHandler = { gate.await() }
+        h.controller.refreshUserProfile(this)
+        testScheduler.runCurrent()
+        h.controller.logoutRuTracker()
+        gate.complete(RuTrackerUserProfile("previous"))
+        testScheduler.advanceUntilIdle()
+        assertFalse(h.state.value.isLoggedIn)
+    }}

@@ -10,11 +10,35 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+// Never hold the launch lock across network I/O. Both success and failure
+// must still belong to the current launch when published.
+internal suspend fun <T> resolveTorrServer(
+    lock: Any,
+    owner: () -> Job?,
+    resolve: suspend () -> T,
+    publish: (Result<T>) -> Unit
+) {
+    val job = currentCoroutineContext().job
+    val result = try {
+        Result.success(resolve())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
+    synchronized(lock) {
+        if (job.isActive && owner() === job) publish(result)
+    }
+}
 
 class TorrentStreamCoordinator(
     private val appContext: Context,
@@ -63,11 +87,13 @@ class TorrentStreamCoordinator(
         }
 
         TorrentStreamService.start(appContext, title)
-        activeTitle = title
         val mode = settingsRepository.settings.value.streamEngineMode
 
         synchronized(launchLock) {
             activeLaunchJob?.cancel()
+            activeTitle = title
+            activeTorrServerHash = null
+            activeTorrServerFiles = emptyList()
             torrServerMonitorJob?.cancel()
             torrServerMonitorJob = null
             activeLaunchJob = scope.launch {
@@ -98,8 +124,11 @@ class TorrentStreamCoordinator(
             activeLaunchJob?.cancel()
             activeLaunchJob = scope.launch {
                 if (mode == StreamEngineMode.TORRSERVER) {
-                    val hash = activeTorrServerHash ?: return@launch
-                    launchTorrServerFile(hash, file)
+                    synchronized(launchLock) {
+                        if (!isActive) return@launch
+                        val hash = activeTorrServerHash ?: return@launch
+                        launchTorrServerFile(hash, file)
+                    }
                 } else {
                     builtInEngine.selectFileAndStream(file)
                 }
@@ -113,13 +142,21 @@ class TorrentStreamCoordinator(
         posterUrl: String?,
         preferredFileIndex: Int?
     ) {
-        torrServerMonitorJob?.cancel()
-        _state.value = TorrentSessionState.ResolvingMetadata(
-            title = title,
-            sourceLabel = "Подключение к TorrServer (${settingsRepository.settings.value.torrServerUrl})..."
-        )
-        try {
-            val result = torrServerClient.addAndResolveFiles(link, title, posterUrl)
+        val job = currentCoroutineContext().job
+        synchronized(launchLock) {
+            if (job !== activeLaunchJob || !job.isActive) return
+            _state.value = TorrentSessionState.ResolvingMetadata(
+                title = title,
+                sourceLabel = "Подключение к TorrServer (${settingsRepository.settings.value.torrServerUrl})..."
+            )
+        }
+        resolveTorrServer(launchLock, { activeLaunchJob }, {
+            torrServerClient.addAndResolveFiles(link, title, posterUrl)
+        }) { response ->
+            val result = response.getOrElse {
+                _state.value = TorrentSessionState.Error(it.localizedMessage ?: "Не удалось подключиться к TorrServer")
+                return@resolveTorrServer
+            }
             activeTorrServerHash = result.hash
             activeTorrServerFiles = result.files
 
@@ -138,10 +175,6 @@ class TorrentStreamCoordinator(
                     )
                 }
             }
-        } catch (e: Exception) {
-            _state.value = TorrentSessionState.Error(
-                e.localizedMessage ?: "Не удалось подключиться к TorrServer"
-            )
         }
     }
 
@@ -161,9 +194,11 @@ class TorrentStreamCoordinator(
             while (isActive) {
                 delay(1500)
                 val stats = torrServerClient.getLiveStats(hash, file.sizeBytes) ?: continue
-                val current = _state.value
-                if (current is TorrentSessionState.Ready && current.streamUrl == streamUrl) {
-                    _state.value = current.copy(stats = stats)
+                synchronized(launchLock) {
+                    val current = _state.value
+                    if (isActive && current is TorrentSessionState.Ready && current.streamUrl == streamUrl) {
+                        _state.value = current.copy(stats = stats)
+                    }
                 }
             }
         }
