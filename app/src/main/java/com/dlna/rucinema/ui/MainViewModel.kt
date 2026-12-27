@@ -10,7 +10,6 @@ import com.dlna.rucinema.data.model.AppSettings
 import com.dlna.rucinema.data.model.ContentType
 import com.dlna.rucinema.data.model.ForumCategory
 import com.dlna.rucinema.data.model.ForumSection
-import com.dlna.rucinema.data.model.PlayerPreference
 import com.dlna.rucinema.data.model.ReleaseItem
 import com.dlna.rucinema.data.model.TopicDetails
 import com.dlna.rucinema.data.model.TorrentVideoFile
@@ -18,17 +17,14 @@ import com.dlna.rucinema.data.parser.RuTrackerHtmlParser
 import com.dlna.rucinema.network.LoginResult
 import com.dlna.rucinema.remote.PhoneRemoteCommand
 import com.dlna.rucinema.remote.PhoneRemoteSession
-import com.dlna.rucinema.torrent.TorrentSessionState
 import com.dlna.rucinema.ui.screens.CollectionShelfState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -99,18 +95,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<CinemaUiState> = _uiState.asStateFlow()
 
-    private val _externalPlayerEvents = MutableSharedFlow<ExternalPlayerRequest>(extraBufferCapacity = 1)
-    val externalPlayerEvents: SharedFlow<ExternalPlayerRequest> = _externalPlayerEvents.asSharedFlow()
+    private val playbackController = PlaybackController(
+        sessionState = streamCoordinator.state,
+        settings = settingsRepository.settings,
+        history = settingsRepository.history,
+        readPlaybackState = {
+            val s = _uiState.value
+            PlaybackUiState(
+                activePlayingRelease = s.activePlayingRelease,
+                openInBuiltInPlayerWhenReady = s.openInBuiltInPlayerWhenReady,
+                isPlayerFullscreenOpen = s.isPlayerFullscreenOpen
+            )
+        },
+        updatePlaybackState = { transform ->
+            _uiState.update { state ->
+                val next = transform(
+                    PlaybackUiState(
+                        activePlayingRelease = state.activePlayingRelease,
+                        openInBuiltInPlayerWhenReady = state.openInBuiltInPlayerWhenReady,
+                        isPlayerFullscreenOpen = state.isPlayerFullscreenOpen
+                    )
+                )
+                state.copy(
+                    activePlayingRelease = next.activePlayingRelease,
+                    openInBuiltInPlayerWhenReady = next.openInBuiltInPlayerWhenReady,
+                    isPlayerFullscreenOpen = next.isPlayerFullscreenOpen
+                )
+            }
+        },
+        startStream = { topicId, title, magnetUri, torrentDownloadUrl, posterUrl, refererUrl, preferredFileIndex ->
+            streamCoordinator.startStream(
+                title = title,
+                magnetUri = magnetUri,
+                torrentDownloadUrl = torrentDownloadUrl,
+                posterUrl = posterUrl,
+                refererUrl = refererUrl,
+                topicId = topicId,
+                preferredFileIndex = preferredFileIndex
+            )
+        },
+        selectEpisodeOrFile = streamCoordinator::selectEpisodeOrFile,
+        stopStream = streamCoordinator::stopSession,
+        recordWatchProgress = settingsRepository::recordWatchProgress,
+        loadTopicDetails = ruTrackerRepository::loadTopicDetails,
+        onFallbackOpenDetails = ::openReleaseDetails,
+        onCacheSizeDirty = ::refreshCacheSize
+    )
+
+    val externalPlayerEvents: SharedFlow<ExternalPlayerRequest> = playbackController.externalPlayerEvents
 
     private var remoteJob: Job? = null
-    private val externalLaunch = ExternalLaunchGate()
     private var detailJob: Job? = null
     private var searchJob: Job? = null
     private var catalogLoadJob: Job? = null
 
     init {
         observePosterEnrichments()
-        observeTorrentSessionForPlayback()
+        playbackController.observeSession(viewModelScope)
         refreshCacheSize()
         if (networkManager.hasActiveSession()) {
             refreshUserProfile(silent = true)
@@ -150,26 +191,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 is PhoneRemoteCommand.PlayDirectMagnet -> {
-                    val directRelease = ReleaseItem(
-                        topicId = "magnet_${System.currentTimeMillis()}",
-                        rawTitle = cmd.title,
-                        cleanTitle = cmd.title,
-                        magnetUri = cmd.magnetUri
-                    )
-                    externalLaunch.reset()
-                    _uiState.update {
-                        it.copy(
-                            activePlayingRelease = directRelease,
-                            openInBuiltInPlayerWhenReady = settingsRepository.settings.value.playerPreference == PlayerPreference.BUILT_IN
-                        )
-                    }
-                    streamCoordinator.startStream(
-                        title = cmd.title,
-                        magnetUri = cmd.magnetUri,
-                        torrentDownloadUrl = null,
-                        posterUrl = null,
-                        refererUrl = null
-                    )
+                    playbackController.playDirectMagnet(cmd.title, cmd.magnetUri)
                 }
 
                 is PhoneRemoteCommand.LoginRequested -> {
@@ -219,36 +241,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ratingKp = m.ratingKp ?: item.ratingKp,
             ratingImdb = m.ratingImdb ?: item.ratingImdb
         )
-    }
-
-    private fun observeTorrentSessionForPlayback() {
-        viewModelScope.launch {
-            streamCoordinator.state.collect { session ->
-                if (session is TorrentSessionState.Ready) {
-                    val state = _uiState.value
-                    if (state.openInBuiltInPlayerWhenReady) {
-                        if (!state.isPlayerFullscreenOpen) {
-                            _uiState.update { it.copy(isPlayerFullscreenOpen = true) }
-                        }
-                    } else if (externalLaunch.claim(session.streamUrl)) {
-                        val resumeMs = state.activePlayingRelease?.let { rel ->
-                            settingsRepository.history.value
-                                .firstOrNull { it.release.topicId == rel.topicId && it.lastFileIndex == session.file.index }
-                                ?.positionMs ?: 0L
-                        } ?: 0L
-
-                        _externalPlayerEvents.tryEmit(
-                            ExternalPlayerRequest(
-                                streamUrl = session.streamUrl,
-                                title = session.title,
-                                fileName = session.file.name,
-                                resumePositionMs = resumeMs
-                            )
-                        )
-                    }
-                }
-            }
-        }
     }
 
     fun openBrowserVerification(
@@ -513,21 +505,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun quickPlayFromHero(item: ReleaseItem) {
-        val useBuiltIn = settingsRepository.settings.value.playerPreference == PlayerPreference.BUILT_IN
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    activePlayingRelease = item,
-                    openInBuiltInPlayerWhenReady = useBuiltIn
-                )
-            }
-            val details = runCatching { ruTrackerRepository.loadTopicDetails(item.topicId, item) }.getOrNull()
-            if (details != null) {
-                startPlaybackFromDetails(details, useBuiltInPlayer = useBuiltIn, preferredFileIndex = null)
-            } else {
-                openReleaseDetails(item)
-            }
-        }
+        playbackController.quickPlayFromHero(viewModelScope, item)
     }
 
     fun startPlaybackFromDetails(
@@ -535,62 +513,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         useBuiltInPlayer: Boolean,
         preferredFileIndex: Int?
     ) {
-        externalLaunch.reset()
-        _uiState.update {
-            it.copy(
-                activePlayingRelease = details.release,
-                openInBuiltInPlayerWhenReady = useBuiltInPlayer,
-                isPlayerFullscreenOpen = false
-            )
-        }
-        val referer = "${settingsRepository.settings.value.forumBaseUrl}/viewtopic.php?t=${details.release.topicId}"
-        streamCoordinator.startStream(
-            topicId = details.release.topicId,
-            title = details.release.cleanTitle,
-            magnetUri = details.magnetUri,
-            torrentDownloadUrl = details.torrentDownloadUrl,
-            posterUrl = details.posterUrl,
-            refererUrl = referer,
-            preferredFileIndex = preferredFileIndex
-        )
+        playbackController.startPlaybackFromDetails(details, useBuiltInPlayer, preferredFileIndex)
     }
 
     fun selectEpisodeToPlay(file: TorrentVideoFile) {
-        externalLaunch.reset()
-        streamCoordinator.selectEpisodeOrFile(file)
+        playbackController.selectEpisodeToPlay(file)
     }
 
     fun openCurrentStreamInExternalPlayer(currentPositionMs: Long) {
-        val session = streamCoordinator.state.value
-        if (session is TorrentSessionState.Ready && externalLaunch.claim(session.streamUrl)) {
-            _uiState.update { it.copy(isPlayerFullscreenOpen = false, openInBuiltInPlayerWhenReady = false) }
-            _externalPlayerEvents.tryEmit(
-                ExternalPlayerRequest(
-                    streamUrl = session.streamUrl,
-                    title = session.title,
-                    fileName = session.file.name,
-                    resumePositionMs = currentPositionMs
-                )
-            )
-        }
+        playbackController.openCurrentStreamInExternalPlayer(currentPositionMs)
     }
 
     fun savePlaybackProgress(file: TorrentVideoFile, positionMs: Long, durationMs: Long) {
-        if (durationMs <= 0L && positionMs <= 10_000L) return
-        val release = _uiState.value.activePlayingRelease ?: return
-        settingsRepository.recordWatchProgress(
-            release = release,
-            fileIndex = file.index,
-            fileName = file.episodeLabel ?: file.name,
-            positionMs = positionMs,
-            durationMs = durationMs
-        )
+        playbackController.savePlaybackProgress(file, positionMs, durationMs)
     }
 
     fun exitPlayerAndStopStream() {
-        _uiState.update { it.copy(isPlayerFullscreenOpen = false) }
-        streamCoordinator.stopSession()
-        refreshCacheSize()
+        playbackController.exitPlayerAndStopStream()
     }
 
     fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
