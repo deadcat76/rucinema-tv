@@ -5,7 +5,7 @@
 | Задача | Где искать |
 |---|---|
 | Вход и UI | MainActivity, RuCinemaApp, ui/MainViewModel. Начни с события экрана и проследи изменение состояния до повторной отрисовки. |
-| Каталог | ui/screens/HomeScreen, CatalogFilter, DetailsAndEpisodesOverlay, ui/components/CatalogFocus и TvComponents отвечают за ряды, фильтры, карточки и фокус. |
+| Каталог | ui/CatalogController, ui/screens/HomeScreen, CatalogFilter, DetailsAndEpisodesOverlay, ui/components/CatalogFocus и TvComponents отвечают за загрузку подборок, поиск, ряды, фильтры, карточки и фокус. |
 | Данные | data/RuTrackerRepository получает HTML через network/NetworkManager. data/parser/RuTrackerHtmlParser и ReleaseTitleParser преобразуют его в data/model/Models. CatalogIndex поддерживает гостевую выборку. |
 | Настройки и история | data/SettingsRepository и PlaybackHistory. Ключ продолжения учитывает тему и индекс файла. Сохраняй совместимость существующих записей. |
 | Поток | torrent/TorrentStreamCoordinator, BuiltInTorrentEngine (libtorrent4j) или TorrServerClient. OpeningPlan вычисляет стартовые части, PieceBudget и StreamCache ограничивают хранение. |

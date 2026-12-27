@@ -5,9 +5,7 @@ import android.graphics.Bitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dlna.rucinema.RuCinemaApp
-import com.dlna.rucinema.data.EnrichedTopicMeta
 import com.dlna.rucinema.data.model.AppSettings
-import com.dlna.rucinema.data.model.ContentType
 import com.dlna.rucinema.data.model.ForumCategory
 import com.dlna.rucinema.data.model.ForumSection
 import com.dlna.rucinema.data.model.ReleaseItem
@@ -20,15 +18,12 @@ import com.dlna.rucinema.remote.PhoneRemoteSession
 import com.dlna.rucinema.ui.screens.CollectionShelfState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.isActive
 
 enum class TvNavTab(val title: String) {
     HOME("Главная"),
@@ -144,13 +139,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val externalPlayerEvents: SharedFlow<ExternalPlayerRequest> = playbackController.externalPlayerEvents
 
+    private val catalogController = CatalogController(
+        enrichedMeta = ruTrackerRepository.enrichedMeta,
+        readCatalogState = {
+            val s = _uiState.value
+            CatalogUiState(
+                shelves = s.shelves,
+                forumCategories = s.forumCategories,
+                selectedForumSection = s.selectedForumSection,
+                forumSectionItems = s.forumSectionItems,
+                isLoadingForumSection = s.isLoadingForumSection,
+                isGlobalLoading = s.isGlobalLoading,
+                catalogError = s.catalogError,
+                searchQuery = s.searchQuery,
+                searchResults = s.searchResults,
+                isSearching = s.isSearching,
+                selectedReleaseForDetails = s.selectedReleaseForDetails,
+                activeTopicDetails = s.activeTopicDetails,
+                isLoadingTopicDetails = s.isLoadingTopicDetails,
+                topicDetailsError = s.topicDetailsError
+            )
+        },
+        updateCatalogState = { transform ->
+            _uiState.update { state ->
+                val next = transform(
+                    CatalogUiState(
+                        shelves = state.shelves,
+                        forumCategories = state.forumCategories,
+                        selectedForumSection = state.selectedForumSection,
+                        forumSectionItems = state.forumSectionItems,
+                        isLoadingForumSection = state.isLoadingForumSection,
+                        isGlobalLoading = state.isGlobalLoading,
+                        catalogError = state.catalogError,
+                        searchQuery = state.searchQuery,
+                        searchResults = state.searchResults,
+                        isSearching = state.isSearching,
+                        selectedReleaseForDetails = state.selectedReleaseForDetails,
+                        activeTopicDetails = state.activeTopicDetails,
+                        isLoadingTopicDetails = state.isLoadingTopicDetails,
+                        topicDetailsError = state.topicDetailsError
+                    )
+                )
+                state.copy(
+                    shelves = next.shelves,
+                    forumCategories = next.forumCategories,
+                    selectedForumSection = next.selectedForumSection,
+                    forumSectionItems = next.forumSectionItems,
+                    isLoadingForumSection = next.isLoadingForumSection,
+                    isGlobalLoading = next.isGlobalLoading,
+                    catalogError = next.catalogError,
+                    searchQuery = next.searchQuery,
+                    searchResults = next.searchResults,
+                    isSearching = next.isSearching,
+                    selectedReleaseForDetails = next.selectedReleaseForDetails,
+                    activeTopicDetails = next.activeTopicDetails,
+                    isLoadingTopicDetails = next.isLoadingTopicDetails,
+                    topicDetailsError = next.topicDetailsError
+                )
+            }
+        },
+        onSyncLoggedInFlag = {
+            _uiState.update { it.copy(isLoggedIn = networkManager.hasActiveSession()) }
+        },
+        forumBaseUrl = { settingsRepository.settings.value.forumBaseUrl },
+        loadIndexAndCollections = ruTrackerRepository::loadIndexAndCollections,
+        loadCollectionReleases = ruTrackerRepository::loadCollectionReleases,
+        loadForumSection = ruTrackerRepository::loadForumSection,
+        searchReleases = ruTrackerRepository::search,
+        loadTopicDetails = ruTrackerRepository::loadTopicDetails,
+        prefetchPoster = ruTrackerRepository::requestPosterPrefetch
+    )
+
     private var remoteJob: Job? = null
-    private var detailJob: Job? = null
-    private var searchJob: Job? = null
-    private var catalogLoadJob: Job? = null
 
     init {
-        observePosterEnrichments()
+        catalogController.observePosterEnrichments(viewModelScope)
         playbackController.observeSession(viewModelScope)
         refreshCacheSize()
         if (networkManager.hasActiveSession()) {
@@ -209,38 +272,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-    }
-
-    private fun observePosterEnrichments() {
-        viewModelScope.launch(Dispatchers.Default) {
-            var previous = emptyMap<String, EnrichedTopicMeta>()
-            ruTrackerRepository.enrichedMeta.collect { metaMap ->
-                val changed = metaMap.filter { (id, value) -> previous[id] != value }
-                previous = metaMap
-                if (changed.isEmpty()) return@collect
-                _uiState.update { state ->
-                    state.copy(
-                        shelves = state.shelves.map { shelf ->
-                            if (shelf.items.none { it.topicId in changed }) shelf
-                            else shelf.copy(items = shelf.items.map { applyMeta(it, changed) })
-                        },
-                        forumSectionItems = state.forumSectionItems.map { applyMeta(it, changed) },
-                        searchResults = state.searchResults.map { applyMeta(it, changed) },
-                    )
-                }
-                kotlinx.coroutines.delay(160) // Conflate bursts of poster updates.
-            }
-        }
-    }
-
-    private fun applyMeta(item: ReleaseItem, map: Map<String, EnrichedTopicMeta>): ReleaseItem {
-        val m = map[item.topicId] ?: return item
-        return item.copy(
-            posterUrl = m.posterUrl ?: item.posterUrl,
-            magnetUri = m.magnetUri ?: item.magnetUri,
-            ratingKp = m.ratingKp ?: item.ratingKp,
-            ratingImdb = m.ratingImdb ?: item.ratingImdb
-        )
     }
 
     fun openBrowserVerification(
@@ -324,91 +355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadCatalogFromRuTracker() {
-        catalogLoadJob?.cancel()
-        catalogLoadJob = viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(
-                    isGlobalLoading = true,
-                    catalogError = null,
-                    isLoggedIn = networkManager.hasActiveSession(),
-                    shelves = state.shelves.map { it.copy(isLoading = true) }
-                )
-            }
-
-            // Step 1: Parse https://rutracker.org/forum/index.php to discover live categories & build collections
-            val indexResult = runCatching { ruTrackerRepository.loadIndexAndCollections() }
-            val (categories, collections) = indexResult.getOrElse { err ->
-                _uiState.update {
-                    it.copy(
-                        isGlobalLoading = false,
-                        catalogError = err.localizedMessage ?: "Ошибка подключения к ${settingsRepository.settings.value.forumBaseUrl}",
-                        shelves = it.shelves.map { s -> s.copy(isLoading = false) }
-                    )
-                }
-                return@launch
-            }
-
-            _uiState.update { state ->
-                state.copy(
-                    forumCategories = categories,
-                    shelves = collections.map { col ->
-                        val prevItems = state.shelves.firstOrNull { it.collection.id == col.id }?.items.orEmpty()
-                        CollectionShelfState(collection = col, items = prevItems, isLoading = true)
-                    }
-                )
-            }
-
-            // Step 2: Load each collection shelf concurrently and track errors if all shelves fail (e.g. Cloudflare 403 on viewforum.php)
-            var firstShelfError: Throwable? = null
-            collections.map { collection ->
-                async {
-                    val result = runCatching {
-                        ruTrackerRepository.loadCollectionReleases(collection)
-                    }
-                    result.exceptionOrNull()?.let { err ->
-                        if (firstShelfError == null) firstShelfError = err
-                    }
-                    val releases = result.getOrDefault(emptyList())
-
-                    _uiState.update { state ->
-                        val updatedShelves = state.shelves.map { shelf ->
-                            if (shelf.collection.id == collection.id) {
-                                shelf.copy(items = releases, isLoading = false)
-                            } else {
-                                shelf
-                            }
-                        }
-                        state.copy(
-                            shelves = updatedShelves,
-                            isGlobalLoading = updatedShelves.any { it.isLoading }
-                        )
-                    }
-                }
-            }.awaitAll()
-
-            // If every single shelf came back empty, surface the exact error instead of leaving an empty screen!
-            _uiState.update { state ->
-                val allEmpty = state.shelves.all { it.items.isEmpty() }
-                if (allEmpty) {
-                    state.copy(
-                        isGlobalLoading = false,
-                        catalogError = firstShelfError?.localizedMessage
-                            ?: "Разделы форума вернули пустой список раздач. Возможно, требуется проверка браузера Cloudflare или смена зеркала."
-                    )
-                } else {
-                    state.copy(isGlobalLoading = false)
-                }
-            }
-
-            // Pre-select first cinema forum section for the "Разделы" tab
-            val firstSection = categories.firstOrNull {
-                it.title.contains("Кино", ignoreCase = true) || it.title.contains("Сериал", ignoreCase = true)
-            }?.sections?.firstOrNull() ?: categories.firstOrNull()?.sections?.firstOrNull()
-
-            if (firstSection != null && _uiState.value.selectedForumSection == null) {
-                selectForumSection(firstSection)
-            }
-        }
+        catalogController.loadCatalog(viewModelScope)
     }
 
     fun selectTab(tab: TvNavTab) {
@@ -423,85 +370,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestPosterPrefetch(item: ReleaseItem) {
-        ruTrackerRepository.requestPosterPrefetch(item)
+        catalogController.requestPosterPrefetch(item)
     }
 
     fun selectForumSection(section: ForumSection) {
-        _uiState.update {
-            it.copy(selectedForumSection = section, isLoadingForumSection = true)
-        }
-        viewModelScope.launch {
-            val releases = runCatching {
-                ruTrackerRepository.loadForumSection(section.forumId)
-            }.getOrDefault(emptyList())
-            _uiState.update {
-                it.copy(forumSectionItems = releases, isLoadingForumSection = false)
-            }
-        }
+        catalogController.selectForumSection(viewModelScope, section)
     }
 
     fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
+        catalogController.updateSearchQuery(query)
     }
 
     fun executeSearch(query: String) {
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return
-        _uiState.update { it.copy(isSearching = true) }
-        searchJob?.cancel()
-        searchJob = viewModelScope.launch {
-            val results = runCatching { ruTrackerRepository.search(trimmed) }.getOrDefault(emptyList())
-            if (!isActive) return@launch
-            _uiState.update {
-                it.copy(searchResults = results, isSearching = false)
-            }
-        }
+        catalogController.executeSearch(viewModelScope, query)
     }
 
     fun openReleaseDetails(item: ReleaseItem) {
-        _uiState.update {
-            it.copy(
-                selectedReleaseForDetails = item,
-                activeTopicDetails = null,
-                isLoadingTopicDetails = true,
-                topicDetailsError = null
-            )
-        }
-        detailJob?.cancel()
-        detailJob = viewModelScope.launch {
-            runCatching { ruTrackerRepository.loadTopicDetails(item.topicId, item) }
-                .onSuccess { details ->
-                    if (!isActive) return@onSuccess
-                    _uiState.update {
-                        it.copy(
-                            selectedReleaseForDetails = details.release,
-                            activeTopicDetails = details,
-                            isLoadingTopicDetails = false
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    if (!isActive) return@onFailure
-                    _uiState.update {
-                        it.copy(
-                            isLoadingTopicDetails = false,
-                            topicDetailsError = err.localizedMessage ?: "Не удалось открыть карточку раздачи"
-                        )
-                    }
-                }
-        }
+        catalogController.openReleaseDetails(viewModelScope, item)
     }
 
     fun closeReleaseDetails() {
-        detailJob?.cancel()
-        _uiState.update {
-            it.copy(
-                selectedReleaseForDetails = null,
-                activeTopicDetails = null,
-                isLoadingTopicDetails = false,
-                topicDetailsError = null
-            )
-        }
+        catalogController.closeReleaseDetails()
     }
 
     fun quickPlayFromHero(item: ReleaseItem) {
@@ -654,13 +543,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun shelvesForTab(tab: TvNavTab, allShelves: List<CollectionShelfState>): List<CollectionShelfState> {
-        return when (tab) {
-            TvNavTab.MOVIES -> allShelves.filter { it.collection.contentType == ContentType.MOVIES }
-            TvNavTab.SERIES -> allShelves.filter {
-                it.collection.contentType == ContentType.SERIES || it.collection.contentType == ContentType.ANIMATION
-            }
-            else -> allShelves
-        }
+        return catalogController.shelvesForTab(tab, allShelves)
     }
 
     override fun onCleared() {
