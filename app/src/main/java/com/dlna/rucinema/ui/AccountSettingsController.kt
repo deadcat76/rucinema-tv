@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 
 internal data class AccountSettingsUiState(
     val browserOverlayUrl: String? = null,
@@ -39,6 +41,9 @@ internal class AccountSettingsController(
     private val onReloadCatalog: () -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
+    private var profileJob: Job? = null
+    private var loginJob: Job? = null
+
     fun openBrowserVerification(
         targetPath: String = "viewforum.php?f=252",
         prefillUsername: String = "",
@@ -85,6 +90,7 @@ internal class AccountSettingsController(
     }
 
     fun refreshUserProfile(scope: CoroutineScope, silent: Boolean = false) {
+        profileJob?.cancel()
         if (!silent) {
             updateState {
                 it.copy(
@@ -93,8 +99,10 @@ internal class AccountSettingsController(
                 )
             }
         }
-        scope.launch {
-            runCatching { fetchAndCacheUserProfile() }
+        profileJob = scope.launch {
+            val result = runCatching { fetchAndCacheUserProfile() }
+            ensureActive()
+            result
                 .onSuccess { profile ->
                     if (profile != null) {
                         updateState {
@@ -130,16 +138,20 @@ internal class AccountSettingsController(
             return
         }
         if (readState().isLoggingIn) return
+        profileJob?.cancel()
 
         updateSettings { it.copy(rutrackerUsername = username) }
         updateState {
             it.copy(
                 isLoggingIn = true,
+                isRefreshingProfile = false,
                 settingsStatusBanner = "Выполняется вход на RuTracker для $username..."
             )
         }
-        scope.launch {
-            when (val res = login(username, password)) {
+        loginJob = scope.launch {
+            val res = login(username, password)
+            ensureActive()
+            when (res) {
                 is LoginResult.Success -> {
                     updateState {
                         it.copy(
@@ -191,10 +203,14 @@ internal class AccountSettingsController(
     }
 
     fun logoutRuTracker() {
+        profileJob?.cancel()
+        loginJob?.cancel()
         clearSession()
         updateState {
             it.copy(
                 isLoggedIn = false,
+                isRefreshingProfile = false,
+                isLoggingIn = false,
                 settingsStatusBanner = "Вы вышли из аккаунта. Приложение работает в гостевом режиме."
             )
         }

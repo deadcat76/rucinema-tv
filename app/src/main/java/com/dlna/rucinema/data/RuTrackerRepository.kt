@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -74,15 +75,13 @@ class RuTrackerRepository(
     suspend fun loadIndexAndCollections(): Pair<List<ForumCategory>, List<CinemaCollection>> =
         withContext(Dispatchers.IO) {
             val base = forumBase()
+            val revision = settingsRepository.profileRevision
             val html = networkManager.getHtml("$base/index.php")
 
             // Opportunistically detect logged-in session & refresh user profile in background!
             RuTrackerHtmlParser.parseHeaderSessionInfo(html, "$base/")?.let { headerInfo ->
-                if (settingsRepository.settings.value.rutrackerUsername != headerInfo.username) {
-                    settingsRepository.updateSettings { it.copy(rutrackerUsername = headerInfo.username) }
-                }
                 repoScope.launch {
-                    runCatching { refreshUserProfileFromHeader(headerInfo) }
+                    runCatching { refreshUserProfileFromHeader(headerInfo, revision) }
                 }
             }
 
@@ -95,16 +94,17 @@ class RuTrackerRepository(
     suspend fun fetchAndCacheUserProfile(): RuTrackerUserProfile? = withContext(Dispatchers.IO) {
         val base = forumBase()
         networkManager.syncSessionFromWebView()
+        val revision = settingsRepository.profileRevision
         val indexHtml = networkManager.getHtml("$base/index.php")
         val headerInfo = RuTrackerHtmlParser.parseHeaderSessionInfo(indexHtml, "$base/")
             ?: return@withContext null
-        settingsRepository.updateSettings { it.copy(rutrackerUsername = headerInfo.username) }
-        refreshUserProfileFromHeader(headerInfo)
+        refreshUserProfileFromHeader(headerInfo, revision)
     }
 
     private suspend fun refreshUserProfileFromHeader(
-        headerInfo: RuTrackerHtmlParser.HeaderSessionInfo
-    ): RuTrackerUserProfile = withContext(Dispatchers.IO) {
+        headerInfo: RuTrackerHtmlParser.HeaderSessionInfo,
+        revision: Long
+    ): RuTrackerUserProfile? = withContext(Dispatchers.IO) {
         val base = forumBase()
         val profileUrl = headerInfo.profileUrl
             ?: if (headerInfo.userId.isNotBlank()) "$base/profile.php?mode=viewprofile&u=${headerInfo.userId}" else null
@@ -133,8 +133,8 @@ class RuTrackerRepository(
                 pmStatus = headerInfo.pmStatus
             )
         }
-        settingsRepository.saveUserProfile(profile)
-        profile
+        ensureActive()
+        profile.takeIf { settingsRepository.commitProfile(revision, it) }
     }
 
     /**
@@ -172,11 +172,14 @@ class RuTrackerRepository(
                     if (collection.id == CollectionCurator.HOT_NEW_MOVIES_ID) 3 else maxForumsToFetch
                 )
             )
-            rawItems = targetForums.map { fid ->
+            val forums = targetForums.map { fid ->
                 async(Dispatchers.IO) {
-                    runCatching { fetchReleasesFromForum(fid, base, currentYear) }.getOrDefault(emptyList())
+                    runCatching { fetchReleasesFromForum(fid, base, currentYear) }
                 }
-            }.awaitAll().flatten()
+            }.awaitAll()
+            ensureActive()
+            rawItems = forums.flatMap { it.getOrDefault(emptyList()) }
+            if (rawItems.isEmpty()) forums.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
         }
 
         rawItems.forEach(guestCatalog::add)

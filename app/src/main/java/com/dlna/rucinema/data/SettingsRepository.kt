@@ -30,7 +30,28 @@ class SettingsRepository(context: Context) {
     private val _userProfile = MutableStateFlow(loadUserProfile())
     val userProfile: StateFlow<RuTrackerUserProfile?> = _userProfile.asStateFlow()
 
-    fun saveUserProfile(profile: RuTrackerUserProfile?) {
+    // Index and explicit profile refreshes may both finish after a logout.
+    @Volatile internal var profileRevision = 0L
+        private set
+
+    @Synchronized
+    internal fun commitProfile(revision: Long, profile: RuTrackerUserProfile): Boolean {
+        if (revision != profileRevision) return false
+        updateSettings { it.copy(rutrackerUsername = profile.username) }
+        saveUserProfile(profile)
+        return true
+    }
+
+    @Synchronized
+    internal fun clearAccount(clearSavedUsername: Boolean) {
+        profileRevision++
+        if (clearSavedUsername) saveUserProfile(null)
+        updateSettings {
+            it.copy(rutrackerSessionCookie = "", rutrackerUsername = if (clearSavedUsername) "" else it.rutrackerUsername)
+        }
+    }
+
+    private fun saveUserProfile(profile: RuTrackerUserProfile?) {
         if (profile == null) {
             prefs.edit().remove("user_profile_json").apply()
         } else {
@@ -76,8 +97,14 @@ class SettingsRepository(context: Context) {
         }.getOrNull()
     }
 
+    @Synchronized
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
+        val previous = _settings.value
+        val updated = transform(previous)
+        if (previous.rutrackerSessionCookie != updated.rutrackerSessionCookie ||
+            previous.rutrackerUsername != updated.rutrackerUsername ||
+            previous.forumBaseUrl != updated.forumBaseUrl
+        ) profileRevision++
         saveSettings(updated)
         _settings.value = updated
     }

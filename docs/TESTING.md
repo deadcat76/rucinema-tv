@@ -2,7 +2,7 @@
 
 ```powershell
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease
-.\gradlew.bat connectedDebugAndroidTest # автотесты D-Pad каталога и плеера на TV AVD без мыши
+.\gradlew.bat connectedDebugAndroidTest # только на отдельном тестовом AVD, после тестов пакет удаляется
 $adb = "$env:ANDROID_HOME/platform-tools/adb.exe"
 & $adb devices -l
 $serial = 'emulator-5554' # замени по выводу devices
@@ -32,3 +32,10 @@ $serial = 'emulator-5554' # замени по выводу devices
 ## Замеры
 
 Запиши SHA, модель, API, ABI, тип сети, режим входа, движок, разрешение, состояние кэша и число пиров. Для каждого сценария выполни три повтора в одинаковых условиях, укажи медиану и разброс. Раздельно измеряй запуск приложения (TotalTime), OK до первого кадра, перемотку до движения картинки, число остановок, PSS, пропущенные кадры интерфейса и пик кэша. Не смешивай холодный кэш с прогретым. Итоги AVD и приставки записывай отдельно.
+
+## Регрессии 1.2.2
+
+- JVM — PlaybackControllerTest (запросы A и B в обратном порядке, выход, прямая ссылка), AccountSettingsControllerTest (выход во время загрузки), CatalogControllerTest (отмена, сбой, успешный пустой ответ), StreamOwnershipTest (каталог кэша, остановка и замена запроса TorrServer).
+- Android — SessionRegressionTest работает с отдельным файлом настроек и локальной тестовой раздачей без трекеров. DpadNavigationTest проверяет фокус и управление на локальном клипе.
+- Для отдельного прогона без удаления приложения установи Debug APK и Android Test APK на тестовый AVD, затем выполни `adb -s SERIAL shell am instrument -w com.dlna.rucinema.test/androidx.test.runner.AndroidJUnitRunner`. При проверке обновления сначала установи предыдущий Release, затем новый Release с -r, до подмены его Debug-сборкой.
+- На живом источнике последовательно выбери серии A → B → C до окончания буферизации и повтори при ротации кэша. Проверь, что остаётся C. Для TorrServer останови поток при получении метаданных и сразу открой другой. Поздний ответ не должен менять заголовок, статистику или состояние нового потока.

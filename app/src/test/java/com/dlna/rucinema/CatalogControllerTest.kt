@@ -245,4 +245,36 @@ class CatalogControllerTest {
         )
         assertEquals(4, harness.controller.shelvesForTab(TvNavTab.HOME, all).size)
     }
+
+    @Test
+    fun cancelledShelfKeepsData() = runTest {
+        val h = Harness()
+        h.indexLoader = { emptyList<ForumCategory>() to listOf(moviesCol) }
+        h.collectionLoader = { listOf(release1) }
+        h.controller.loadCatalog(this)
+        testScheduler.advanceUntilIdle()
+        h.collectionLoader = { kotlinx.coroutines.awaitCancellation() }
+        h.controller.loadCatalog(this)
+        testScheduler.runCurrent()
+        h.indexLoader = { error("Offline") }
+        h.controller.loadCatalog(this)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(release1), h.state.value.shelves.single().items)
+    }
+    @Test
+    fun failedShelfKeepsDataButSuccessfulEmptyResponseClearsIt() = runTest {
+        val h = Harness()
+        h.indexLoader = { emptyList<ForumCategory>() to listOf(moviesCol) }
+        h.collectionLoader = { listOf(release1) }
+        h.controller.loadCatalog(this)
+        testScheduler.advanceUntilIdle()
+        h.collectionLoader = { error("Offline") }
+        h.controller.loadCatalog(this)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(release1), h.state.value.shelves.single().items)
+        h.collectionLoader = { emptyList() }
+        h.controller.loadCatalog(this)
+        testScheduler.advanceUntilIdle()
+        assertTrue(h.state.value.shelves.single().items.isEmpty())
+    }
 }

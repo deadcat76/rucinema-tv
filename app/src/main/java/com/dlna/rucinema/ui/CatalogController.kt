@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -99,6 +100,7 @@ internal class CatalogController(
 
             // Step 1: Parse index.php to discover live categories & build collections
             val indexResult = runCatching { loadIndexAndCollections() }
+            ensureActive()
             val (categories, collections) = indexResult.getOrElse { err ->
                 updateCatalogState {
                     it.copy(
@@ -125,15 +127,16 @@ internal class CatalogController(
             collections.map { collection ->
                 async {
                     val result = runCatching { loadCollectionReleases(collection) }
+                    ensureActive()
                     result.exceptionOrNull()?.let { err ->
                         firstShelfError.compareAndSet(null, err)
                     }
-                    val releases = result.getOrDefault(emptyList())
+                    val releases = result.getOrNull()
 
                     updateCatalogState { state ->
                         val updatedShelves = state.shelves.map { shelf ->
                             if (shelf.collection.id == collection.id) {
-                                shelf.copy(items = releases, isLoading = false)
+                                shelf.copy(items = releases ?: shelf.items, isLoading = false)
                             } else {
                                 shelf
                             }

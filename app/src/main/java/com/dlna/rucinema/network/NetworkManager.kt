@@ -202,15 +202,7 @@ class NetworkManager(
             cm.flush()
         }
 
-        if (clearSavedUsername) {
-            settingsRepository.saveUserProfile(null)
-        }
-        settingsRepository.updateSettings {
-            it.copy(
-                rutrackerSessionCookie = "",
-                rutrackerUsername = if (clearSavedUsername) "" else it.rutrackerUsername
-            )
-        }
+        settingsRepository.clearAccount(clearSavedUsername)
     }
 
     fun getClient(): OkHttpClient {

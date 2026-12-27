@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 internal data class PlaybackUiState(
     val activePlayingRelease: ReleaseItem? = null,
@@ -85,22 +86,26 @@ internal class PlaybackController(
         }
     }
 
+    private var quickPlayJob: Job? = null
+
+    private fun cancelQuickPlay() {
+        quickPlayJob?.cancel()
+        quickPlayJob = null
+    }
+
     fun quickPlayFromHero(scope: CoroutineScope, item: ReleaseItem): Job {
+        cancelQuickPlay()
         val useBuiltIn = settings.value.playerPreference == PlayerPreference.BUILT_IN
         return scope.launch {
-            updatePlaybackState {
-                it.copy(
-                    activePlayingRelease = item,
-                    openInBuiltInPlayerWhenReady = useBuiltIn
-                )
-            }
             val details = runCatching { loadTopicDetails(item.topicId, item) }.getOrNull()
+            if (!isActive) return@launch
+            quickPlayJob = null
             if (details != null) {
                 startPlaybackFromDetails(details, useBuiltInPlayer = useBuiltIn, preferredFileIndex = null)
             } else {
                 onFallbackOpenDetails(item)
             }
-        }
+        }.also { quickPlayJob = it }
     }
 
     fun startPlaybackFromDetails(
@@ -108,6 +113,7 @@ internal class PlaybackController(
         useBuiltInPlayer: Boolean,
         preferredFileIndex: Int?
     ) {
+        cancelQuickPlay()
         externalLaunch.reset()
         updatePlaybackState {
             it.copy(
@@ -129,6 +135,7 @@ internal class PlaybackController(
     }
 
     fun playDirectMagnet(title: String, magnetUri: String, nowMs: Long = System.currentTimeMillis()) {
+        cancelQuickPlay()
         val directRelease = ReleaseItem(
             topicId = "magnet_$nowMs",
             rawTitle = title,
@@ -154,6 +161,7 @@ internal class PlaybackController(
     }
 
     fun selectEpisodeToPlay(file: TorrentVideoFile) {
+        cancelQuickPlay()
         externalLaunch.reset()
         selectEpisodeOrFile(file)
     }
@@ -186,6 +194,7 @@ internal class PlaybackController(
     }
 
     fun exitPlayerAndStopStream() {
+        cancelQuickPlay()
         updatePlaybackState { it.copy(isPlayerFullscreenOpen = false) }
         stopStream()
         onCacheSizeDirty()
