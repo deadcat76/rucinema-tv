@@ -2,6 +2,7 @@
 
 ```powershell
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease
+.\gradlew.bat connectedDebugAndroidTest # автотесты D-Pad каталога и плеера на TV AVD без мыши
 $adb = "$env:ANDROID_HOME/platform-tools/adb.exe"
 & $adb devices -l
 $serial = 'emulator-5554' # замени по выводу devices

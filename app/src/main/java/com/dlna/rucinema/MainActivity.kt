@@ -338,7 +338,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
 }
 
 @Composable
-private fun TopSpatialNavigationHeader(
+internal fun TopSpatialNavigationHeader(
     selectedTab: FocusRequester,
     currentTab: TvNavTab,
     isLoggedIn: Boolean,
