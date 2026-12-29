@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -82,6 +83,8 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -121,6 +124,7 @@ fun CinemaPlayerScreen(
     onOpenInExternalPlayer: (Long) -> Unit,
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onExitPlayer: () -> Unit,
+    cancelPendingRead: (String) -> Unit = {},
     episodeHistory: Map<Int, com.dlna.rucinema.data.model.WatchHistoryItem> = emptyMap()
 ) {
     val context = LocalContext.current
@@ -136,10 +140,13 @@ fun CinemaPlayerScreen(
     var osdInteractionTick by remember { mutableIntStateOf(0) }
     var activeSheet by remember { mutableStateOf(PlayerSideSheet.NONE) }
 
-    var isPlaying by remember { mutableStateOf(true) }
+    var wantsPlayback by remember { mutableStateOf(true) }
+    var retries by remember { mutableIntStateOf(0) }
+    var retryPending by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var positionMs by remember { mutableLongStateOf(0L) }
+    var pendingSeek by remember(streamUrl) { mutableLongStateOf(-1L) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var bufferedMs by remember { mutableLongStateOf(0L) }
 
@@ -180,7 +187,7 @@ fun CinemaPlayerScreen(
             if (group.type == C.TRACK_TYPE_AUDIO) {
                 for (i in 0 until group.length) {
                     val fmt = group.getTrackFormat(i)
-                    val lang = fmt.language?.let { Locale(it).getDisplayLanguage(Locale("ru")) }
+                    val lang = fmt.language?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.forLanguageTag("ru")) }
                         ?.replaceFirstChar { it.uppercase() }
                     val channels = when (fmt.channelCount) {
                         6 -> "5.1"
@@ -207,7 +214,7 @@ fun CinemaPlayerScreen(
             } else if (group.type == C.TRACK_TYPE_TEXT) {
                 for (i in 0 until group.length) {
                     val fmt = group.getTrackFormat(i)
-                    val lang = fmt.language?.let { Locale(it).getDisplayLanguage(Locale("ru")) }
+                    val lang = fmt.language?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale.forLanguageTag("ru")) }
                         ?.replaceFirstChar { it.uppercase() }
                     val title = listOfNotNull(fmt.label, lang)
                         .distinct()
@@ -232,8 +239,8 @@ fun CinemaPlayerScreen(
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                wantsPlayback = playWhenReady
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -252,7 +259,16 @@ fun CinemaPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                playerError = "Формат видео не поддерживается встроенным декодером (${error.errorCodeName}). Откройте поток во внешнем плеере (Vimu / VLC)."
+                if (error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
+                    if (retries < 2) {
+                        retries++
+                        retryPending = true
+                        isBuffering = true
+                    } else {
+                        isBuffering = false
+                        playerError = "Не удалось прочитать поток. Проверьте соединение и доступность источника."
+                    }
+                } else playerError = "Формат видео не поддерживается встроенным декодером (${error.errorCodeName}). Откройте поток во внешнем плеере (Vimu / VLC)."
                 showOsd = true
             }
         }
@@ -267,33 +283,78 @@ fun CinemaPlayerScreen(
         }
     }
 
+    LaunchedEffect(streamUrl, retryPending, wantsPlayback) {
+        if (retryPending && wantsPlayback) {
+            delay(1000L * retries)
+            retryPending = false
+            exoPlayer.prepare()
+        }
+    }
+
     LaunchedEffect(streamUrl) {
+        retries = 0
+        retryPending = false
         playerError = null
         isBuffering = true
-        exoPlayer.setMediaItem(MediaItem.fromUri(streamUrl), initialPositionMs)
+        val uri = streamUrl.toUri()
+        val item = MediaItem.fromUri(uri)
+        if (uri.host == "127.0.0.1" && uri.path?.startsWith("/stream/") == true) {
+            // The local Range server waits up to 30 s for a verified piece. A shorter
+            // client timeout would cancel the range and restart the exact same wait.
+            val http = DefaultHttpDataSource.Factory().setReadTimeoutMs(35_000)
+            val source = DefaultMediaSourceFactory(http).createMediaSource(item)
+            exoPlayer.setMediaSource(source, initialPositionMs)
+        } else {
+            exoPlayer.setMediaItem(item, initialPositionMs)
+        }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
         showOsd = true
         osdInteractionTick++
     }
 
-    LaunchedEffect(exoPlayer) {
+    LaunchedEffect(streamUrl, pendingSeek) {
+        val target = pendingSeek
+        if (target >= 0L) {
+            // Repeated D-pad presses update the preview but issue one Range request.
+            delay(220L)
+            val needsRange = target !in exoPlayer.currentPosition..exoPlayer.bufferedPosition
+            if (needsRange && exoPlayer.isCurrentMediaItemSeekable) {
+                // A blocking HTTP read may otherwise hold up Media3's loader until timeout.
+                cancelPendingRead(streamUrl)
+            }
+            exoPlayer.seekTo(target)
+            bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+            pendingSeek = -1L
+        }
+    }
+
+    LaunchedEffect(exoPlayer, streamUrl) {
         var ticks = 0
         while (true) {
-            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+            if (pendingSeek < 0L) {
+                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+            }
             val dur = exoPlayer.duration
             if (dur > 0L) durationMs = dur
             ticks++
-            if (ticks % 10 == 0 && positionMs > 10_000L && durationMs > 0) {
+            if (pendingSeek < 0L && ticks % 10 == 0 && positionMs > 10_000L && durationMs > 0) {
                 onSaveProgress(positionMs, durationMs)
             }
             delay(1000)
         }
     }
 
-    LaunchedEffect(showOsd, osdInteractionTick, isPlaying, isBuffering, activeSheet, playerError) {
-        if (showOsd && isPlaying && !isBuffering && activeSheet == PlayerSideSheet.NONE && playerError == null) {
+    LaunchedEffect(streamUrl, isBuffering, wantsPlayback, retries) {
+        if (retries > 0 && !isBuffering && wantsPlayback) {
+            delay(30_000)
+            if (exoPlayer.isPlaying) retries = 0
+        }
+    }
+
+    LaunchedEffect(showOsd, osdInteractionTick, wantsPlayback, isBuffering, activeSheet, playerError) {
+        if (showOsd && wantsPlayback && !isBuffering && activeSheet == PlayerSideSheet.NONE && playerError == null) {
             delay(5500)
             showOsd = false
         }
@@ -326,11 +387,12 @@ fun CinemaPlayerScreen(
     }
 
     fun seekRelative(deltaMs: Long) {
-        val target = (exoPlayer.currentPosition + deltaMs)
+        val base = if (pendingSeek >= 0L) pendingSeek else exoPlayer.currentPosition
+        val target = (base + deltaMs)
             .coerceAtLeast(0L)
             .let { if (durationMs > 0L) it.coerceAtMost(durationMs) else it }
-        exoPlayer.seekTo(target)
-        bufferedMs = exoPlayer.totalBufferedDuration.coerceAtLeast(0L)
+        pendingSeek = target
+        bufferedMs = 0L
         positionMs = target
         showOsd = true
         osdInteractionTick++
@@ -358,7 +420,7 @@ fun CinemaPlayerScreen(
                         KeyEvent.KEYCODE_DPAD_CENTER,
                         KeyEvent.KEYCODE_ENTER,
                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            if (exoPlayer.playWhenReady) exoPlayer.pause() else exoPlayer.play()
                             showOsd = true
                             true
                         }
@@ -383,7 +445,7 @@ fun CinemaPlayerScreen(
                 } else {
                     when (keyEvent.nativeKeyEvent.keyCode) {
                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            if (exoPlayer.playWhenReady) exoPlayer.pause() else exoPlayer.play()
                             true
                         }
                         KeyEvent.KEYCODE_MEDIA_REWIND -> {
@@ -428,7 +490,7 @@ fun CinemaPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        if (isBuffering && playerError == null) {
+        if ((isBuffering || retryPending) && wantsPlayback && playerError == null) {
             Row(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -445,7 +507,11 @@ fun CinemaPlayerScreen(
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(
-                    text = "Буферизация • ${bufferedMs / 1000} с • ${liveStats.speedFormatted} • Пиры ${liveStats.peers}",
+                    text = when {
+                        retryPending -> "Буферизация • Переподключение $retries/2"
+                        liveStats.stalledNoPeersSeconds >= 5 -> "Буферизация • Поиск пиров • ${liveStats.stalledNoPeersSeconds} с"
+                        else -> "Буферизация • Запас ${bufferedMs / 1000} с • ${liveStats.speedFormatted} • Пиры ${liveStats.peers}"
+                    },
                     color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
@@ -458,9 +524,9 @@ fun CinemaPlayerScreen(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .width(560.dp)
-                    .focusProperties { exit = { FocusRequester.Cancel } }
+                    .focusProperties { onExit = { cancelFocusChange() } }
                     .focusGroup(),
-                title = "Требуется внешний видеодекодер",
+                title = "Ошибка воспроизведения",
                 accentColor = CinemaColors.Crimson
             ) {
                 Text(text = playerError.orEmpty(), color = Color.White, fontSize = 14.sp)
@@ -597,7 +663,7 @@ fun CinemaPlayerScreen(
                                     }
                                     KeyEvent.KEYCODE_DPAD_CENTER,
                                     KeyEvent.KEYCODE_ENTER -> {
-                                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                        if (exoPlayer.playWhenReady) exoPlayer.pause() else exoPlayer.play()
                                         osdInteractionTick++
                                         true
                                     }
@@ -650,13 +716,13 @@ fun CinemaPlayerScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             TvActionButton(
-                                text = if (isPlaying) "Пауза" else "Играть",
-                                icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                text = if (wantsPlayback) "Пауза" else "Играть",
+                                icon = if (wantsPlayback) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 isPrimary = true,
                                 compact = true,
                                 modifier = Modifier.focusRequester(playPauseFocusRequester),
                                 onClick = {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    if (exoPlayer.playWhenReady) exoPlayer.pause() else exoPlayer.play()
                                 }
                             )
                             TvActionButton(
@@ -777,7 +843,7 @@ fun CinemaPlayerScreen(
                     .clip(RoundedCornerShape(24.dp))
                     .background(CinemaColors.Surface.copy(alpha = 0.96f))
                     .border(1.dp, CinemaColors.GlassStrokeBright, RoundedCornerShape(24.dp))
-                    .focusProperties { exit = { FocusRequester.Cancel } }
+                    .focusProperties { onExit = { cancelFocusChange() } }
                     .focusGroup()
                     .padding(22.dp)
             ) {
@@ -912,5 +978,5 @@ private fun formatDuration(ms: Long): String {
     val hours = totalSec / 3600L
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L
-    return if (hours > 0L) String.format("%d:%02d:%02d", hours, mins, secs) else String.format("%02d:%02d", mins, secs)
+    return if (hours > 0L) String.format(Locale.ROOT, "%d:%02d:%02d", hours, mins, secs) else String.format(Locale.ROOT, "%02d:%02d", mins, secs)
 }

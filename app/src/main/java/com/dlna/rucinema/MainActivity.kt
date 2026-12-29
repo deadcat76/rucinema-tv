@@ -152,6 +152,7 @@ private fun RuCinemaTvRoot(viewModel: MainViewModel) {
                 onSaveProgress = { posMs, durMs ->
                     viewModel.savePlaybackProgress(readyState.file, posMs, durMs, next)
                 },
+                cancelPendingRead = viewModel.streamCoordinator.builtInEngine::cancelPendingRead,
                 onExitPlayer = { viewModel.exitPlayerAndStopStream() }
             )
         }

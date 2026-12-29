@@ -26,7 +26,7 @@ git worktree list
 
 ## Сборка
 
-Установи JDK 17, Android SDK Platform 34, Build Tools 34.0.0, Platform Tools. Задай JAVA_HOME и ANDROID_HOME либо sdk.dir в локальном local.properties для Gradle. Для эмулятора нужны Android Emulator, образ TV и AVD MiBoxS_TV. Первый запуск Gradle требует сети.
+Установи JDK 17, Android SDK Platform 37.1, Build Tools 36.0.0, NDK 28.2.13676358, Platform Tools. Задай JAVA_HOME и ANDROID_HOME либо sdk.dir в локальном local.properties для Gradle. Для эмулятора нужны Android Emulator, образ TV и AVD MiBoxS_TV. Первый запуск Gradle требует сети.
 
 ```powershell
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug

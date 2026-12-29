@@ -1,6 +1,7 @@
 package com.dlna.rucinema.data
 
 import com.dlna.rucinema.data.model.WatchHistoryItem
+import java.util.Locale
 
 internal fun List<WatchHistoryItem>.record(item: WatchHistoryItem): List<WatchHistoryItem> {
     val topics = mutableSetOf<String>()
@@ -29,8 +30,8 @@ internal val WatchHistoryItem.fraction: Float?
 internal fun Long.playTime(): String {
     val seconds = coerceAtLeast(0) / 1000
     val minutes = seconds / 60
-    return if (minutes >= 60) "%d:%02d:%02d".format(minutes / 60, minutes % 60, seconds % 60)
-    else "%d:%02d".format(minutes, seconds % 60)
+    return if (minutes >= 60) "%d:%02d:%02d".format(Locale.ROOT, minutes / 60, minutes % 60, seconds % 60)
+    else "%d:%02d".format(Locale.ROOT, minutes, seconds % 60)
 }
 
 internal fun WatchHistoryItem.progressLabel(): String = when {

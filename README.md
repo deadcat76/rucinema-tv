@@ -5,7 +5,7 @@
 
 Кинотеатр для **Android TV и Google TV** с управлением обычным пультом. RuCinema TV собирает каталог фильмов и сериалов из открытых разделов RuTracker и воспроизводит выбранный файл из раздачи по мере загрузки. Основное устройство для разработки — **Xiaomi TV Box S (2nd Gen)**.
 
-**[Скачать APK 1.3.0](https://github.com/deadcat76/rucinema-tv/releases/download/v1.3.0/RuCinema-TV-1.3.0.apk)** · [Контрольная сумма SHA-256](https://github.com/deadcat76/rucinema-tv/releases/download/v1.3.0/RuCinema-TV-1.3.0.apk.sha256) · [Все релизы](https://github.com/deadcat76/rucinema-tv/releases) · [История изменений](CHANGELOG.md)
+**[Скачать APK 1.3.1](https://github.com/deadcat76/rucinema-tv/releases/download/v1.3.1/RuCinema-TV-1.3.1.apk)** · [Контрольная сумма SHA-256](https://github.com/deadcat76/rucinema-tv/releases/download/v1.3.1/RuCinema-TV-1.3.1.apk.sha256) · [Все релизы](https://github.com/deadcat76/rucinema-tv/releases) · [История изменений](CHANGELOG.md)
 
 ![На главной странице видны сезон, серия, полоса прогресса и время просмотра](docs/images/continue.png)
 
@@ -20,7 +20,7 @@
 3. Запустите **RuCinema TV**. Выберите фильм или сериал в каталоге и нажмите **OK** на постере.
 4. В карточке нажмите **«Смотреть сейчас»** или **«Выбрать серию»**. Встроенный движок и плеер работают без отдельной установки TorrServer.
 
-**Обновление с 1.2.2.** Установите APK поверх текущей версии, чтобы сохранить настройки и историю. Если Android сообщает о конфликте подписи, проверьте источник APK перед удалением приложения. При удалении локальная история может быть потеряна.
+**Обновление с 1.3.0.** Установите APK поверх текущей версии, чтобы сохранить настройки и историю. Если Android сообщает о конфликте подписи, проверьте источник APK перед удалением приложения. При удалении локальная история может быть потеряна.
 
 <details>
 <summary>Установка через ADB и проверка файла в PowerShell</summary>
@@ -28,12 +28,12 @@
 Выполните команды в папке со скачанным APK. Сверьте хеш с файлом `.sha256` из того же релиза. Убедитесь, что в списке ADB есть только нужная приставка со статусом `device`.
 
 ```powershell
-Get-FileHash .\RuCinema-TV-1.3.0.apk -Algorithm SHA256
+Get-FileHash .\RuCinema-TV-1.3.1.apk -Algorithm SHA256
 adb devices -l
-adb install -r .\RuCinema-TV-1.3.0.apk
+adb install -r .\RuCinema-TV-1.3.1.apk
 ```
 
-Если подключено несколько устройств, укажите серийный номер приставки с помощью `adb -s SERIAL install -r .\RuCinema-TV-1.3.0.apk`.
+Если подключено несколько устройств, укажите серийный номер приставки с помощью `adb -s SERIAL install -r .\RuCinema-TV-1.3.1.apk`.
 
 </details>
 
@@ -78,9 +78,11 @@ adb install -r .\RuCinema-TV-1.3.0.apk
 | Вариант | Как работает |
 | --- | --- |
 | Встроенный движок | libtorrent4j загружает части выбранного файла, локальный HTTP-сервер передаёт их плееру. По умолчанию лимит кэша составляет 1536 МиБ, очистка при выходе включена. |
-| TorrServer MatriX | Подключается к уже запущенному серверу. Для сервера на самой приставке адрес по умолчанию — `http://127.0.0.1:8090`. Для другого устройства укажите его адрес и нажмите «Сохранить и проверить связь». |
+| TorrServer MatriX | Подключается к уже запущенному серверу. Для сервера на самой приставке адрес по умолчанию — `http://127.0.0.1:8090`. Для другого устройства укажите HTTPS-адрес с доверенным сертификатом вместо HTTP и нажмите «Сохранить и проверить связь». |
 | Встроенный плеер | AndroidX Media3 ExoPlayer использует системные декодеры и расширение Jellyfin FFmpeg для поддерживаемых аудиоформатов. |
 | Внешний плеер | Передаёт поток установленному приложению, например Vimu или VLC. Управление дорожками и перемоткой переходит к нему. |
+
+На Android 17 и новее разрешите доступ к локальной сети в настройках приложения, если используете веб-пульт или сетевой TorrServer.
 
 ### Если видео долго запускается или останавливается
 
@@ -90,12 +92,12 @@ adb install -r .\RuCinema-TV-1.3.0.apk
 
 ## Сборка и разработка
 
-Для ветки `main` нужны **JDK 17**, **Android SDK Platform 34**, **Build Tools 34.0.0** и **Platform Tools**. Задайте `JAVA_HOME` и `ANDROID_HOME`. Gradle Wrapper входит в репозиторий.
+Для сборки из исходников нужны **JDK 17**, **Android SDK Platform 37.1**, **Build Tools 36.0.0**, **NDK 28.2.13676358** и **Platform Tools**. Задайте `JAVA_HOME` и `ANDROID_HOME`. Gradle Wrapper входит в репозиторий.
 
 ```powershell
 git clone https://github.com/deadcat76/rucinema-tv.git
 cd rucinema-tv
-.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease
+.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleDebug assembleRelease assembleDebugAndroidTest
 ```
 
 В Linux и macOS используйте `./gradlew` вместо `.\gradlew.bat`. Готовый Debug APK находится в `app/build/outputs/apk/debug/app-debug.apk`.

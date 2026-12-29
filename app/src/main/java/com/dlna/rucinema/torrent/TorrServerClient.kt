@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,6 +21,15 @@ data class TorrServerAddResult(
     val files: List<TorrentVideoFile>
 )
 
+internal fun torrServerBaseUrl(value: String): String {
+    val url = value.trim().ifBlank { "http://127.0.0.1:8090" }.toHttpUrlOrNull()
+        ?: throw IllegalArgumentException("Проверьте адрес TorrServer")
+    require(url.isHttps || url.host == "127.0.0.1" || url.host == "localhost") {
+        "Для сетевого TorrServer требуется HTTPS. Измените адрес в настройках."
+    }
+    return url.toString().trimEnd('/')
+}
+
 class TorrServerClient(
     private val settingsRepository: SettingsRepository
 ) {
@@ -31,7 +41,7 @@ class TorrServerClient(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private fun baseUrl(): String =
-        settingsRepository.settings.value.torrServerUrl.trim().trimEnd('/').ifBlank { "http://127.0.0.1:8090" }
+        torrServerBaseUrl(settingsRepository.settings.value.torrServerUrl)
 
     private fun Request.Builder.applyAuthIfConfigured(): Request.Builder {
         val s = settingsRepository.settings.value
@@ -50,7 +60,7 @@ class TorrServerClient(
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                resp.body?.string()?.trim().orEmpty().ifBlank { "TorrServer доступен" }
+                resp.body.string().trim().ifBlank { "TorrServer доступен" }
             }
         }
     }
@@ -79,7 +89,7 @@ class TorrServerClient(
             if (!resp.isSuccessful) {
                 throw IOException("TorrServer ответил HTTP ${resp.code}. Проверьте запуск TorrServer по адресу $base")
             }
-            JSONObject(resp.body?.string() ?: "{}")
+            JSONObject(resp.body.string())
         }
 
         val hash = initialJson.optString("hash").takeIf { it.isNotBlank() }
@@ -163,7 +173,7 @@ class TorrServerClient(
                 .post(payload.toString().toRequestBody(jsonMedia))
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else JSONObject(resp.body?.string() ?: "{}")
+                if (!resp.isSuccessful) null else JSONObject(resp.body.string())
             }
         }.getOrNull()
     }

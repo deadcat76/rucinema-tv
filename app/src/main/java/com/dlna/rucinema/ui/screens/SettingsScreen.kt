@@ -1,6 +1,13 @@
 package com.dlna.rucinema.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,7 +26,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -33,6 +42,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -50,8 +60,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -98,10 +107,21 @@ fun SettingsScreen(
     onReloadCatalog: () -> Unit
 ) {
     val focusManager = LocalFocusManager.current
+    val context = LocalContext.current
+    fun canAccessLan() = Build.VERSION.SDK_INT < 37 ||
+        context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+    var lanGranted by remember { mutableStateOf(canAccessLan()) }
+    val requestLan = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        lanGranted = it
+    }
+    LifecycleResumeEffect(Unit) {
+        lanGranted = canAccessLan()
+        onPauseOrDispose { }
+    }
     var activeSubTab by remember { mutableStateOf(SettingsSubTab.PROFILE) }
 
     var loginInput by remember { mutableStateOf(settings.rutrackerUsername) }
-    var passwordInput by remember { mutableStateOf("") }
+    val passwordInput = remember { TextFieldState() }
     var customMirrorInput by remember(settings.baseUrl) { mutableStateOf(settings.baseUrl) }
     var proxyHostInput by remember(settings.proxyHost) { mutableStateOf(settings.proxyHost) }
     var proxyPortInput by remember(settings.proxyPort) { mutableStateOf(settings.proxyPort.toString()) }
@@ -174,6 +194,21 @@ fun SettingsScreen(
 
         Spacer(Modifier.height(16.dp))
 
+        if (Build.VERSION.SDK_INT >= 37 && !lanGranted && activeSubTab != SettingsSubTab.PROFILE) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvActionButton(
+                    text = "Разрешить доступ к локальной сети",
+                    compact = true,
+                    onClick = { requestLan.launch(Manifest.permission.ACCESS_LOCAL_NETWORK) }
+                )
+                Text(
+                    "Для пульта с телефона, домашнего прокси и TorrServer на другом устройстве",
+                    color = CinemaColors.TextSecondary, fontSize = 12.sp
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
         // Main Bento Workspace for selected sub-tab
         Box(modifier = Modifier.fillMaxSize()) {
             when (activeSubTab) {
@@ -189,10 +224,9 @@ fun SettingsScreen(
                         loginInput = loginInput,
                         passwordInput = passwordInput,
                         onLoginInputChange = { loginInput = it },
-                        onPasswordInputChange = { passwordInput = it },
                         onSubmitLogin = {
                             focusManager.clearFocus()
-                            onLoginRuTracker(loginInput.trim(), passwordInput)
+                            onLoginRuTracker(loginInput.trim(), passwordInput.text.toString())
                         },
                         onOpenBrowserLogin = {
                             focusManager.clearFocus()
@@ -201,7 +235,7 @@ fun SettingsScreen(
                         onRefreshProfile = onRefreshProfile,
                         onLogout = {
                             focusManager.clearFocus()
-                            passwordInput = ""
+                            passwordInput.clearText()
                             onLogoutRuTracker()
                         }
                     )
@@ -283,7 +317,7 @@ fun SettingsScreen(
                                 )
                             } else {
                                 Text(
-                                    text = "Адрес локального или домашнего TorrServer MatriX:",
+                                    text = "TorrServer на другом устройстве требует HTTPS. На приставке можно использовать HTTP.",
                                     color = CinemaColors.TextSecondary,
                                     fontSize = 12.5.sp
                                 )
@@ -464,7 +498,7 @@ fun SettingsScreen(
                     }
                 }
 
-                SettingsSubTab.REMOTE -> PhoneRemotePanel(phoneRemoteStatus, qrCodeBitmap, onRemoteVisible)
+                SettingsSubTab.REMOTE -> if (lanGranted) PhoneRemotePanel(phoneRemoteStatus, qrCodeBitmap, onRemoteVisible)
             }
         }
     }
@@ -485,9 +519,8 @@ private fun ProfileSubScreen(
     favoritesCount: Int,
     watchedCount: Int,
     loginInput: String,
-    passwordInput: String,
+    passwordInput: TextFieldState,
     onLoginInputChange: (String) -> Unit,
-    onPasswordInputChange: (String) -> Unit,
     onSubmitLogin: () -> Unit,
     onOpenBrowserLogin: () -> Unit,
     onRefreshProfile: () -> Unit,
@@ -537,7 +570,7 @@ private fun ProfileSubScreen(
                             )
                             if (!userProfile?.avatarUrl.isNullOrBlank()) {
                                 AsyncImage(
-                                    model = userProfile?.avatarUrl,
+                                    model = userProfile.avatarUrl,
                                     contentDescription = displayName,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -565,7 +598,7 @@ private fun ProfileSubScreen(
                                 )
                                 if (!userProfile?.userId.isNullOrBlank()) {
                                     CinemaBadge(
-                                        text = "ID #${userProfile?.userId}",
+                                        text = "ID #${userProfile.userId}",
                                         backgroundColor = Color.White.copy(alpha = 0.06f),
                                         textColor = CinemaColors.TextSecondary
                                     )
@@ -695,13 +728,17 @@ private fun ProfileSubScreen(
                         imeAction = ImeAction.Next,
                         modifier = Modifier.weight(1f)
                     )
-                    TvSettingsTextField(
-                        value = passwordInput,
-                        onValueChange = onPasswordInputChange,
-                        label = "Пароль",
-                        isPassword = true,
-                        imeAction = ImeAction.Done,
-                        onImeDone = onSubmitLogin,
+                    OutlinedSecureTextField(
+                        state = passwordInput,
+                        label = { Text("Пароль", fontSize = 12.sp) },
+                        textObfuscationMode = TextObfuscationMode.Hidden,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        onKeyboardAction = { onSubmitLogin() },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = tvFieldColors(),
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -747,9 +784,7 @@ private fun TvSettingsTextField(
     onValueChange: (String) -> Unit,
     label: String,
     modifier: Modifier = Modifier,
-    isPassword: Boolean = false,
     imeAction: ImeAction = ImeAction.Done,
-    onImeDone: (() -> Unit)? = null
 ) {
     OutlinedTextField(
         value = value,
@@ -757,19 +792,20 @@ private fun TvSettingsTextField(
         label = { Text(label, fontSize = 12.sp) },
         singleLine = true,
         shape = RoundedCornerShape(14.dp),
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(imeAction = imeAction),
-        keyboardActions = KeyboardActions(onDone = { onImeDone?.invoke() }),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = Color.White,
-            unfocusedBorderColor = CinemaColors.GlassStrokeBright,
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            focusedLabelColor = CinemaColors.Gold,
-            unfocusedLabelColor = CinemaColors.TextSecondary,
-            focusedContainerColor = Color.White.copy(alpha = 0.05f),
-            unfocusedContainerColor = Color.White.copy(alpha = 0.025f)
-        ),
+        colors = tvFieldColors(),
         modifier = modifier
     )
 }
+
+@Composable
+private fun tvFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = Color.White,
+    unfocusedBorderColor = CinemaColors.GlassStrokeBright,
+    focusedTextColor = Color.White,
+    unfocusedTextColor = Color.White,
+    focusedLabelColor = CinemaColors.Gold,
+    unfocusedLabelColor = CinemaColors.TextSecondary,
+    focusedContainerColor = Color.White.copy(alpha = 0.05f),
+    unfocusedContainerColor = Color.White.copy(alpha = 0.025f)
+)

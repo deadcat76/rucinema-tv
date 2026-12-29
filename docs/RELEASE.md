@@ -10,7 +10,7 @@ GitHub Actions запускает Android при push, PR в main, теге v* �
 
 ## Подготовка без публикации
 
-PowerShell 7, Git, JDK 17, ANDROID_HOME и Build Tools 34.0.0. Проверь versionName, возрастание versionCode относительно установленной версии и единственную непустую секцию с номером в CHANGELOG.md. Из корня выполни
+PowerShell 7, Git, JDK 17, ANDROID_HOME, Build Tools 36.0.0 и NDK 28.2.13676358. Проверь versionName, возрастание versionCode относительно установленной версии и единственную непустую секцию с номером в CHANGELOG.md. Из корня выполни
 
 ```powershell
 ./scripts/release.ps1 -MetadataOnly

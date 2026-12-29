@@ -443,6 +443,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         remoteJob?.cancel()
         streamCoordinator.stopSession()
-        super.onCleared()
     }
 }

@@ -3,12 +3,14 @@ package com.dlna.rucinema
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.SystemClock
+import android.security.NetworkSecurityPolicy
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dlna.rucinema.data.SettingsRepository
 import com.dlna.rucinema.data.continueWatching
 import com.dlna.rucinema.data.model.ReleaseItem
 import com.dlna.rucinema.data.model.TorrentVideoFile
 import com.dlna.rucinema.data.model.RuTrackerUserProfile
+import com.dlna.rucinema.torrent.LocalTorrentHttpServer
 import com.dlna.rucinema.torrent.ownedTorrentHandle
 import org.junit.Assert.*
 import org.junit.Test
@@ -17,10 +19,36 @@ import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.TorrentInfo
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
 
 class SessionRegressionTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun localStreamUsesHttpWhileRemoteHostsRequireHttps() {
+        val policy = NetworkSecurityPolicy.getInstance()
+        assertTrue(policy.isCleartextTrafficPermitted("127.0.0.1"))
+        assertTrue(policy.isCleartextTrafficPermitted("localhost"))
+        assertFalse(policy.isCleartextTrafficPermitted("192.168.1.20"))
+        assertFalse(policy.isCleartextTrafficPermitted("example.org"))
+        val server = LocalTorrentHttpServer()
+        try {
+            server.ensureStarted()
+            val connection = URL("http://127.0.0.1:${server.listeningPort}/stream").openConnection() as HttpURLConnection
+            try {
+                connection.connectTimeout = 3000
+                connection.readTimeout = 3000
+                // The server responds even before a torrent has been registered.
+                assertEquals(HttpURLConnection.HTTP_NOT_FOUND, connection.responseCode)
+            } finally {
+                connection.disconnect()
+            }
+        } finally {
+            server.stop()
+        }
+    }
 
     @Test
     fun savedEpisodesSurviveReopeningAndContinueAtNextFile() {

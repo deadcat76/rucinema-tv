@@ -211,7 +211,7 @@ class RemoteConfigWebServer(
         <option value="TORRSERVER" ${if (s.streamEngineMode == StreamEngineMode.TORRSERVER) "selected" else ""}>TorrServer MatriX</option>
       </select>
 
-      <label>Адрес TorrServer</label>
+      <label>Адрес TorrServer (для сетевого сервера требуется HTTPS)</label>
       <input name="torrServerUrl" value="${escapeHtml(s.torrServerUrl)}" placeholder="http://127.0.0.1:8090"/>
 
       <button type="submit">Сохранить настройки на ТВ</button>
