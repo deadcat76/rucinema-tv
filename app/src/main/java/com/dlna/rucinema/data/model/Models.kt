@@ -1,5 +1,7 @@
 package com.dlna.rucinema.data.model
 
+import java.util.Locale
+
 enum class ProxyType(val label: String) {
     NONE("Прямое подключение (или VPN на роутере/приставке)"),
     SOCKS5("SOCKS5 прокси"),
@@ -127,7 +129,7 @@ data class TorrentVideoFile(
         get() {
             val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
             val mb = sizeBytes / (1024.0 * 1024.0)
-            return if (gb >= 1.0) String.format("%.2f ГБ", gb) else String.format("%.0f МБ", mb)
+            return if (gb >= 1.0) String.format(Locale.getDefault(), "%.2f ГБ", gb) else String.format(Locale.getDefault(), "%.0f МБ", mb)
         }
 }
 

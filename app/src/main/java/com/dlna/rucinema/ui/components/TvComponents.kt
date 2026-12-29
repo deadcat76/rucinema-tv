@@ -298,9 +298,9 @@ fun BentoCard(
 fun BentoStatTile(
     label: String,
     value: String,
+    modifier: Modifier = Modifier,
     hint: String? = null,
-    accentColor: Color = CinemaColors.IceBlue,
-    modifier: Modifier = Modifier
+    accentColor: Color = CinemaColors.IceBlue
 ) {
     val shape = RoundedCornerShape(16.dp)
     Column(
@@ -345,8 +345,8 @@ fun BentoStatTile(
 fun CinemaBadge(
     text: String,
     backgroundColor: Color,
-    textColor: Color = Color.White,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    textColor: Color = Color.White
 ) {
     val shape = RoundedCornerShape(50)
     Box(

@@ -34,7 +34,7 @@ try {
         $remote = Invoke-VerifiedCommand git @('ls-remote',"https://github.com/$repo.git",'refs/heads/main',"refs/tags/$tag")
         if (@($remote).Count -ne 1 -or $remote -ne "$head$([char]9)refs/heads/main") { throw 'Expected current main and unused tag' }
     }
-    $sdk = Join-Path $env:ANDROID_HOME 'build-tools/34.0.0'
+    $sdk = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0'
     $wrapper = if ($IsWindows) { '.\gradlew.bat' } else { './gradlew' }
     Invoke-VerifiedCommand $wrapper @('--no-daemon','clean','testDebugUnitTest','lintDebug','assembleRelease')
     $apk = 'app/build/outputs/apk/release/app-release.apk'

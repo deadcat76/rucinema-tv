@@ -36,7 +36,7 @@ import com.dlna.rucinema.data.model.WatchHistoryItem
 import com.dlna.rucinema.torrent.TorrentSessionState
 import com.dlna.rucinema.ui.screens.TorrentLoadingAndEpisodesOverlay
 import androidx.compose.ui.test.isFocused
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -65,6 +65,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import fi.iki.elonen.NanoHTTPD
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(AndroidJUnit4::class)
 class DpadNavigationTest {
@@ -440,6 +443,57 @@ class DpadNavigationTest {
     }
 
     @Test
+    fun pauseDuringBufferingSurvivesFirstData() = withDelayedClip { gate ->
+        waitForText("Буферизация", substring = true)
+        waitForFocused(hasText("Пауза"))
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        waitForText("Играть")
+        gate.countDown()
+        waitForText("00:12", substring = true)
+        composeRule.onNodeWithText("Играть").assertIsFocused()
+        sendKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        composeRule.waitUntil(5000L) { hasTimestampAtLeastSeconds(1) }
+    }
+
+    @Test
+    fun playerReconnectsAfterTemporaryHttpError() = withDelayedClip(failFirst = true) { gate ->
+        waitForText("Переподключение", substring = true, timeoutMs = 25_000L)
+        gate.countDown()
+        composeRule.waitUntil(10_000L) { hasTimestampAtLeastSeconds(1) }
+    }
+
+    private fun withDelayedClip(failFirst: Boolean = false, verify: (CountDownLatch) -> Unit) {
+        val wav = createSilentWavFile(durationSeconds = 12)
+        val gate = CountDownLatch(1)
+        val server = object : NanoHTTPD("127.0.0.1", 0) {
+            override fun serve(session: IHTTPSession): Response {
+                if (failFirst && gate.count > 0) {
+                    return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not ready")
+                }
+                gate.await(15, TimeUnit.SECONDS)
+                return newFixedLengthResponse(Response.Status.OK, "audio/wav", wav.inputStream(), wav.length())
+            }
+        }
+        try {
+            server.start()
+            val clip = TorrentVideoFile(0, "test.wav", "test.wav", wav.length(), "Test")
+            setTvContent {
+                CinemaPlayerScreen(
+                    movieTitle = "Тест", streamUrl = "http://127.0.0.1:${server.listeningPort}/test.wav",
+                    activeFile = clip, allFiles = listOf(clip), liveStats = LiveStreamStats(),
+                    initialPositionMs = 0L, onSwitchEpisode = {}, onOpenInExternalPlayer = {},
+                    onSaveProgress = { _, _ -> }, onExitPlayer = {}
+                )
+            }
+            verify(gate)
+        } finally {
+            gate.countDown()
+            server.stop()
+            wav.delete()
+        }
+    }
+
+    @Test
     fun playerPauseSeekSideMenuAndExitViaDpad() {
         val wavFile = createSilentWavFile(durationSeconds = 120)
         val episodes = listOf(
@@ -485,6 +539,11 @@ class DpadNavigationTest {
             waitForText("◀ -30с / +30с ▶", substring = true)
 
             sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            sendKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            composeRule.waitUntil(5_000L) { hasTimestampAtLeastSeconds(55) }
+            // Let the preview settle and verify the actual playback clock too.
+            composeRule.waitUntil(5_000L) { hasTimestampAtLeastSeconds(62) }
+            sendKey(KeyEvent.KEYCODE_DPAD_LEFT)
             composeRule.waitUntil(5_000L) {
                 hasTimestampAtLeastSeconds(25)
             }

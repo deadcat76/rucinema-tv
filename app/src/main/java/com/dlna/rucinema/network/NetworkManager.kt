@@ -1,6 +1,7 @@
 package com.dlna.rucinema.network
 
 import android.content.Context
+import androidx.core.content.edit
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import com.dlna.rucinema.data.SettingsRepository
@@ -275,7 +276,7 @@ class NetworkManager(
         val call = getClient().newCall(reqBuilder.build())
         if (timeoutMs != null) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
         call.execute().use { response ->
-            val bytes = response.body?.bytes() ?: ByteArray(0)
+            val bytes = response.body.bytes()
             val contentType = response.header("Content-Type").orEmpty()
             val charset = when {
                 contentType.contains("utf-8", ignoreCase = true) -> Charsets.UTF_8
@@ -308,7 +309,7 @@ class NetworkManager(
             if (!response.isSuccessful) {
                 throw IOException("HTTP ${response.code} при скачивании $url")
             }
-            response.body?.bytes() ?: throw IOException("Пустой файл")
+            response.body.bytes().also { if (it.isEmpty()) throw IOException("Пустой файл") }
         }
     }
 
@@ -345,7 +346,7 @@ class NetworkManager(
                 .build()
 
             getClient().newCall(request).execute().use { response ->
-                val bytes = response.body?.bytes() ?: ByteArray(0)
+                val bytes = response.body.bytes()
                 val html = String(bytes, detectHtmlCharset(bytes))
 
                 if (isCloudflareChallenge(response.code, html)) {
@@ -408,7 +409,7 @@ class NetworkManager(
                 }
             }
         }.toSet()
-        cookiePrefs.edit().putStringSet("cookies_v1", serialized).apply()
+        cookiePrefs.edit { putStringSet("cookies_v1", serialized) }
     }
 
     private fun loadPersistedCookies() {

@@ -28,13 +28,13 @@ jobs:
           java-version: '17'
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: 'platforms;android-34 build-tools;34.0.0'
+          packages: 'platforms;android-37.1 build-tools;36.0.0 ndk;28.2.13676358'
           log-accepted-android-sdk-licenses: false
       - name: Check release notes and version
         shell: pwsh
         run: ./scripts/release.ps1 -MetadataOnly
       - name: Build and verify
-        run: ./gradlew --no-daemon --continue testDebugUnitTest lintDebug assembleDebug assembleRelease
+        run: ./gradlew --no-daemon --continue testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleDebug assembleRelease assembleDebugAndroidTest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -3,7 +3,7 @@ package com.dlna.rucinema.player
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.widget.Toast
 import com.dlna.rucinema.torrent.EpisodeNameParser
 
@@ -21,7 +21,7 @@ object ExternalPlayerLauncher {
         resumePositionMs: Long = 0L
     ): Boolean {
         val mimeType = EpisodeNameParser.guessMimeType(fileName)
-        val uri = Uri.parse(streamUrl)
+        val uri = streamUrl.toUri()
 
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, mimeType)

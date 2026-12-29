@@ -42,7 +42,6 @@ import java.io.File
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 
 // Equal info hashes identify the torrent, not the episode's cache generation.
 // libtorrent may return a canonicalized Android path. Each stream directory
@@ -73,6 +72,8 @@ class BuiltInTorrentEngine(
     private val cache = StreamCache(rootCacheDir) { settingsRepository.settings.value.maxCacheSizeMb }
     private val sessionManager = SessionManager()
     private val localHttpServer = LocalTorrentHttpServer()
+
+    fun cancelPendingRead(streamUrl: String) = localHttpServer.cancelPendingRead(streamUrl)
 
     private val _state = MutableStateFlow<TorrentSessionState>(TorrentSessionState.Idle)
     val state: StateFlow<TorrentSessionState> = _state.asStateFlow()
@@ -111,7 +112,7 @@ class BuiltInTorrentEngine(
 
     private var monitorJob: Job? = null
 
-    private fun ensureSessionStarted() {
+    private suspend fun ensureSessionStarted() {
         if (!alertListenerRegistered) {
             alertListenerRegistered = true
             sessionManager.addListener(object : AlertListener {
@@ -157,6 +158,9 @@ class BuiltInTorrentEngine(
     private fun applyBaseStreamingSettings() {
         runCatching {
             val pack = SettingsPack()
+            // The selected pieces can be complete while the movie is still playing.
+            // Keep the session's seed connections usable across window changes.
+            pack.setBoolean(settings_pack.bool_types.close_redundant_connections.swigValue(), false)
             pack.isEnableDht = true
             pack.isEnableLsd = true
             pack.dhtBootstrapNodes =
@@ -179,11 +183,14 @@ class BuiltInTorrentEngine(
         }
     }
 
-    private fun configureNetworkInterfaceBinding() {
+    private suspend fun configureNetworkInterfaceBinding() {
+        val status = if (settingsRepository.settings.value.preferDirectTorrentInterface) {
+            VpnBypassHelper.resolveDirectPhysicalInterface(appContext)
+        } else null
         runCatching {
             var desiredInterface = ""
-            if (settingsRepository.settings.value.preferDirectTorrentInterface) {
-                when (val status = VpnBypassHelper.resolveDirectPhysicalInterface(appContext)) {
+            if (status != null) {
+                when (status) {
                     is DirectInterfaceStatus.DirectBypassReady -> {
                         desiredInterface = status.interfaceName
                         activeEngineModeBadge = "Встроенный (мимо VPN • ${status.interfaceName})"
@@ -394,14 +401,19 @@ class BuiltInTorrentEngine(
         val firstPiece = (fileOffset / pieceLen).toInt()
         val lastPiece = ((fileOffset + (fileSize - 1L).coerceAtLeast(0L)) / pieceLen).toInt()
 
-        val resume = settingsRepository.history.value.any {
+        val bookmark = settingsRepository.history.value.firstOrNull {
             it.release.topicId == currentTopicId && it.lastFileIndex == videoFile.index && it.resumePosition() > 0L
         }
-        val opening = OpeningPlan.create(fileSize, fileOffset, pieceLen, settingsRepository.settings.value.prebufferMb, resume)
+        val resume = bookmark != null
+        val hints = bookmark?.let {
+            resumePieces(fileSize, fileOffset, pieceLen, it.resumePosition(), it.durationMs)
+        } ?: IntRange.EMPTY
+        val ceiling = settingsRepository.settings.value.prebufferMb
+        val opening = OpeningPlan.create(fileSize, fileOffset, pieceLen, ceiling, resume)
         val openingEnd = (firstPiece + opening.pieces - 1).coerceAtMost(lastPiece)
 
         val window = DownloadWindow(
-            ti, videoFile.index, firstPiece, lastPiece, openingEnd, pieceLen, sessionFolder, priorities
+            ti, videoFile.index, firstPiece, lastPiece, openingEnd, pieceLen, sessionFolder, priorities, hints
         )
 
         val sessionId = UUID.randomUUID().toString().take(8)
@@ -432,6 +444,10 @@ class BuiltInTorrentEngine(
                 return true
             }
 
+            override fun onPieceReady(fileByteOffset: Long, reader: Long) {
+                if (readers.current(reader)) onReadRequest(fileByteOffset, reader)
+            }
+
             override fun flushDiskCache() {
                 val h = sessionManager.find(hash) ?: return
                 if (h.isValid) {
@@ -450,8 +466,8 @@ class BuiltInTorrentEngine(
                     saveDirName = sessionFolder.name
                 )
                 activeWindow = window
-                // Phase 1 (Prebuffering): dedicate 100% of peer bandwidth strictly to opening pieces + tail container index
-                window.prioritizeOpeningOnly(validHandle)
+                // Keep a low-priority runway queued while verifying the opening.
+                window.prioritize(validHandle, firstPiece, opening = true)
                 val streamUrl = localHttpServer.registerStream(bridge)
                 startMonitoringProgress(
                     window = window,
@@ -461,7 +477,7 @@ class BuiltInTorrentEngine(
                     firstPiece = firstPiece,
                     lastPiece = lastPiece,
                     pieceLen = pieceLen,
-                    opening = opening
+                    opening = opening, fileOffset = fileOffset, ceiling = ceiling, resume = resume
                 )
                 true
             }
@@ -492,7 +508,7 @@ class BuiltInTorrentEngine(
     // in verified pieces: libtorrent would still report those bytes as available.
     private inner class DownloadWindow(
         val info: TorrentInfo, fileIndex: Int, val first: Int, val last: Int, val openingEnd: Int,
-        val length: Long, dir: File, val priorities: Array<Priority>
+        val length: Long, dir: File, val priorities: Array<Priority>, val hints: IntRange
     ) {
         private val path = info.files().filePath(fileIndex)
         @Volatile var file = File(dir, path)
@@ -500,68 +516,104 @@ class BuiltInTorrentEngine(
         @Volatile var pending: Int? = null
         @Volatile var generationId: Long = 0L
         private var budget = PieceBudget(cache.remaining() - 8 * MIB, length)
-        private var previous = -1000
-        private var streamingWindowExpanded = false
+        private var starting = true
+        private var lastRead = -1
+        private var canExpand = false
+        private var waitingFor = -1
+        private var previous = -1
+        private var retry = PieceRetry()
+        private var lastDiscovery = android.os.SystemClock.elapsedRealtime()
 
-        /**
-         * Phase 1 (Prebuffering): restrict active requests strictly to the opening pieces + final container
-         * index piece so peers don't waste 200+ MB on later pieces while the opening pieces are still incomplete.
-         */
-        @Synchronized fun prioritizeOpeningOnly(handle: TorrentHandle) {
-            if (rotating || !handle.isValid) return
-            val initial = Priority.array(Priority.IGNORE, info.numPieces())
-            for (p in first..openingEnd) {
-                if (budget.reserve(p)) initial[p] = Priority.TOP_PRIORITY
-            }
-            if (last > openingEnd && budget.reserve(last)) {
-                initial[last] = Priority.DEFAULT
-            }
-            handle.prioritizePieces(initial)
-            val flags = deadline_flags_t()
-            for (p in first..openingEnd) {
-                handle.setPieceDeadline(p, 60 + (p - first) * 40, flags)
+        @Synchronized fun discover(handle: TorrentHandle, now: Long) {
+            if (rotating || !handle.isValid || now - lastDiscovery < 12_000L) return
+            lastDiscovery = now
+            runCatching {
+                handle.forceDHTAnnounce()
+                handle.forceReannounce()
             }
         }
 
-        @Synchronized fun prioritize(handle: TorrentHandle, requested: Int) {
+        @Synchronized fun expandIfReady(handle: TorrentHandle) {
+            if (!canExpand || rotating || pending != null || waitingFor >= 0 || !handle.isValid) return
+            if (lastRead < 0 || !PieceWindow.hasRunway(lastRead, last, length, handle::havePiece)) return
+            // Only refill once per narrow window. Never move past the actual reader.
+            prioritize(handle, lastRead, refill = true)
+        }
+
+        @Synchronized fun prioritize(handle: TorrentHandle, requested: Int, opening: Boolean = false, refill: Boolean = false) {
             if (rotating || !handle.isValid) return
             val anchor = requested.coerceIn(first, last)
+            val cached = handle.havePiece(anchor)
             if (!budget.reserve(anchor)) {
-                if (!handle.havePiece(anchor)) pending = anchor
+                if (!cached) pending = anchor
                 return
             }
             pending = null
-            if (streamingWindowExpanded && abs(anchor - previous) <= 2 && handle.havePiece(anchor)) return
-            if (streamingWindowExpanded && anchor == previous) return
-            if (previous < 0 && !streamingWindowExpanded) {
-                val initial = Priority.array(Priority.IGNORE, info.numPieces())
-                initial[anchor] = Priority.TOP_PRIORITY
-                handle.prioritizePieces(initial)
-            } else if (abs(anchor - previous) > 8) {
-                handle.clearPieceDeadlines()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val stalled = retry.due(if (cached) -1 else anchor, now)
+            // A container index probe must not evict playback data even on a cache miss.
+            if (anchor == last && previous >= 0) {
+                if (!cached) handle.setPieceDeadline(last, 60, deadline_flags_t())
+                if (stalled) discover(handle, now)
+                return
             }
-            streamingWindowExpanded = true
-            previous = anchor
+            val sequential = !starting && lastRead >= 0 && anchor == lastRead + 1
+            if (anchor > openingEnd) starting = false
+            lastRead = anchor
+            val waiting = !opening && !cached
+            // A sequential cache miss is not a seek. Keep the existing download
+            // queue and promote the next block rather than cancelling in-flight data.
+            if (waiting && sequential && previous >= 0 && anchor - previous in 1..2) {
+                waitingFor = anchor
+                handle.setPieceDeadline(anchor, 0, deadline_flags_t())
+                return
+            }
+            if (waiting && waitingFor == anchor) {
+                if (stalled) {
+                    handle.setPieceDeadline(anchor, 0, deadline_flags_t())
+                    discover(handle, now)
+                }
+                return
+            }
+            val leavingOpening = previous <= openingEnd && anchor > openingEnd && !hints.isEmpty()
+            if (!refill && !waiting && waitingFor < 0 && previous >= 0 && anchor - previous in 0..2 && !leavingOpening) return
+            waitingFor = if (waiting) anchor else -1
+            val warmStart = starting && !hints.isEmpty()
+            val runway = !opening && !waiting && !warmStart &&
+                PieceWindow.hasRunway(anchor, last, length, handle::havePiece)
+            val plan = PieceWindow.plan(anchor, last, length, budget,
+                if (opening || warmStart) openingEnd else null, waiting, runway)
+            val priorities = Priority.array(Priority.IGNORE, info.numPieces())
+            plan.tail?.let { priorities[it] = Priority.DEFAULT }
+            for (p in plan.range) {
+                priorities[p] = when {
+                    p in plan.urgent -> Priority.TOP_PRIORITY
+                    !runway -> Priority.LOW
+                    else -> Priority.DEFAULT
+                }
+            }
+            if (warmStart) {
+                for (p in hints) {
+                    if (p !in plan.urgent && budget.reserve(p)) priorities[p] = Priority.SIX
+                }
+            }
+            // Never install a temporary "all wanted pieces complete" selection.
+            handle.clearPieceDeadlines()
+            handle.prioritizePieces(priorities)
             val flags = deadline_flags_t()
-            for (p in maxOf(first, last - 1)..last) {
-                if (budget.reserve(p)) {
-                    handle.piecePriority(p, Priority.TOP_PRIORITY)
-                    handle.setPieceDeadline(p, 300, flags)
-                }
+            for (p in plan.urgent) {
+                if (!handle.havePiece(p)) handle.setPieceDeadline(p, 60 + (p - anchor) * 150, flags)
             }
-            val urgent = (32 * MIB / length).toInt().coerceIn(2, 48)
-            // Tiny pieces still need enough requests to satisfy the configured prebuffer.
-            val opening = (settingsRepository.settings.value.prebufferMb.coerceIn(8, 64) * MIB + length - 1) / length
-            val ahead = (320 * MIB / length).toInt().coerceIn(urgent + 2, maxOf(160, opening.toInt()))
-            for (p in anchor..minOf(last, anchor + ahead)) {
-                if (!budget.reserve(p)) break
-                if (p - anchor <= urgent) {
-                    handle.piecePriority(p, Priority.TOP_PRIORITY)
-                    handle.setPieceDeadline(p, 80 + (p - anchor) * 45, flags)
-                } else if (p < last - 1) {
-                    handle.piecePriority(p, Priority.DEFAULT)
-                }
+            // Start the neighbour in parallel while the player waits for the anchor.
+            if (waiting && anchor < plan.range.last && !handle.havePiece(anchor + 1)) {
+                handle.setPieceDeadline(anchor + 1, 650, flags)
             }
+            // Fetch the container cues early. A probe for them would otherwise
+            // serialize two network waits before a seek can even be issued.
+            plan.tail?.takeIf { it !in plan.urgent && !handle.havePiece(it) && (opening || warmStart) }
+                ?.let { handle.setPieceDeadline(it, 500, flags) }
+            canExpand = !opening && !waiting && !warmStart && !runway && plan.range.last < last
+            previous = if (opening) -1 else anchor
         }
 
         suspend fun rotate(old: TorrentHandle, hash: Sha1Hash, anchor: Int): Boolean {
@@ -591,8 +643,12 @@ class BuiltInTorrentEngine(
                 currentSaveDir = next
                 file = File(next, path)
                 budget = PieceBudget(cache.remaining() - 8 * MIB, length)
-                previous = -1000
-                streamingWindowExpanded = false
+                starting = false
+                lastRead = -1
+                canExpand = false
+                waitingFor = -1
+                previous = -1
+                retry = PieceRetry()
                 sessionManager.download(info, next, null, priorities, null, torrent_flags_t())
                 next
             }
@@ -618,6 +674,7 @@ class BuiltInTorrentEngine(
                                 pending = null
                                 rotating = false
                                 prioritize(next, anchor)
+                                android.util.Log.i("RuCinemaStream", "Cache rotation complete")
                             }
                             true
                         }
@@ -643,11 +700,12 @@ class BuiltInTorrentEngine(
         firstPiece: Int,
         lastPiece: Int,
         pieceLen: Long,
-        opening: OpeningPlan
+        opening: OpeningPlan, fileOffset: Long, ceiling: Int, resume: Boolean
     ) {
         monitorJob = scope.launch {
             var isReady = false
-            var lastAnnounce = android.os.SystemClock.elapsedRealtime()
+            var target = opening
+            var extraUntil: Long? = null
             var noPeersSince: Long? = null
             var lastHashFailureCount = 0
             var peakBufferedBytes = 0L
@@ -699,6 +757,7 @@ class BuiltInTorrentEngine(
                     _state.value = TorrentSessionState.Error("Загрузка остановлена для защиты накопителя. Освободите место или выберите TorrServer.")
                     break
                 }
+                if (isReady) window.expandIfReady(h)
                 val status = h.status()
                 var readyOpeningPieces = 0
                 if (!isReady) {
@@ -708,33 +767,40 @@ class BuiltInTorrentEngine(
                 if (status.numPeers() == 0 && status.numSeeds() == 0) {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (noPeersSince == null) noPeersSince = now
-                    if (now - lastAnnounce >= 8000L) {
-                        lastAnnounce = now
-                        runCatching {
-                            h.forceDHTAnnounce()
-                            h.forceReannounce()
-                        }
-                    }
+                    window.discover(h, now)
                 } else {
                     noPeersSince = null
                 }
 
-                val targetBytes = opening.bytes
                 if (!isReady && readyOpeningPieces >= requiredOpeningPieces) {
-                    isReady = true
-                    // Phase 2: Opening pieces verified! Expand streaming lookahead window now.
-                    window.prioritize(h, firstPiece)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (extraUntil == null) {
+                        window.prioritize(h, firstPiece)
+                        if (!resume) {
+                            target = opening.adaptive(videoFile.sizeBytes, fileOffset, pieceLen, ceiling,
+                                status.downloadPayloadRate().toLong(), status.numPeers())
+                        }
+                        extraUntil = now + 5000L
+                    }
+                    for (i in requiredOpeningPieces until target.pieces) {
+                        if (h.havePiece(firstPiece + i)) readyOpeningPieces++
+                    }
+                    val extraReady = readyOpeningPieces == target.pieces
+                    isReady = extraReady || now >= extraUntil
+                    if (isReady && !extraReady) target = opening
                 }
+                val targetBytes = target.bytes
                 // Only count blocks from the opening range. Keep progress monotonic during SHA-1 piece verification
                 // unless an actual HashFailedAlert resets the piece.
                 val smoothBufferedBytes = if (isReady) targetBytes else {
                     val partial = h.getDownloadQueue().sumOf { part ->
                         val index = part.pieceIndex()
-                        if (index in firstPiece..checkEnd && !h.havePiece(index)) {
+                        if (index in firstPiece until (firstPiece + target.pieces) && !h.havePiece(index)) {
                             pieceLen * part.finished() / part.blocksInPiece().coerceAtLeast(1)
                         } else 0L
                     }
-                    val currentBytes = (readyOpeningPieces * pieceLen + partial).coerceAtMost(targetBytes * 99 / 100)
+                    val currentBytes = (readyOpeningPieces * pieceLen + partial - fileOffset % pieceLen)
+                        .coerceIn(0L, targetBytes * 99 / 100)
                     if (errorState.openingHashFailures > lastHashFailureCount) {
                         lastHashFailureCount = errorState.openingHashFailures
                         peakBufferedBytes = readyOpeningPieces * pieceLen

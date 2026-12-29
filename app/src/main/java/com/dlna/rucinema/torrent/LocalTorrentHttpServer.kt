@@ -4,7 +4,9 @@ import fi.iki.elonen.NanoHTTPD
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.SocketException
 import java.net.URLEncoder
 
 internal interface PieceAvailabilityBridge {
@@ -18,6 +20,7 @@ internal interface PieceAvailabilityBridge {
     fun hasPiece(pieceIndex: Int): Boolean
     val readers: ReaderOrder
     fun onReadRequest(fileByteOffset: Long, reader: Long): Boolean
+    fun onPieceReady(fileByteOffset: Long, reader: Long) {}
     fun flushDiskCache()
 }
 
@@ -39,7 +42,15 @@ internal class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
         return "http://127.0.0.1:$listeningPort/stream/${bridge.sessionId}/$safeName"
     }
 
+    fun cancelPendingRead(streamUrl: String) {
+        val bridge = activeBridge ?: return
+        if (streamUrl.startsWith("http://127.0.0.1:$listeningPort/stream/${bridge.sessionId}/")) {
+            bridge.readers.supersede()
+        }
+    }
+
     fun clearStream() {
+        activeBridge?.readers?.supersede()
         activeBridge = null
     }
 
@@ -47,7 +58,7 @@ internal class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
         val bridge = activeBridge
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "No active stream")
 
-        if (!session.uri.startsWith("/stream/${bridge.sessionId}")) {
+        if (!session.uri.startsWith("/stream/${bridge.sessionId}/")) {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Session expired")
         }
 
@@ -73,7 +84,12 @@ internal class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
         )
 
         val status = if (byteRange.isPartial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
-        return newFixedLengthResponse(status, mimeType, stream, byteRange.contentLength).apply {
+        return object : Response(status, mimeType, stream, byteRange.contentLength) {
+            override fun send(outputStream: OutputStream) {
+                super.send(RangeOutput(outputStream) { stream.close() })
+            }
+        }.apply {
+            closeConnection(true)
             addHeader("Accept-Ranges", "bytes")
             if (byteRange.isPartial) {
                 addHeader(
@@ -86,7 +102,25 @@ internal class LocalTorrentHttpServer : NanoHTTPD("127.0.0.1", 0) {
     }
 }
 
-private class TorrentPieceInputStream(
+// NanoHTTPD logs socket write failures before the handler can close the reader.
+// A cancelled Range is terminal for this connection, not a disk read failure.
+internal class RangeOutput(private val sink: OutputStream, private val cancel: () -> Unit) : OutputStream() {
+    private var disconnected = false
+    private inline fun deliver(block: () -> Unit) {
+        if (disconnected) return
+        try {
+            block()
+        } catch (_: SocketException) {
+            disconnected = true
+            cancel()
+        }
+    }
+    override fun write(b: Int) = deliver { sink.write(b) }
+    override fun write(b: ByteArray, off: Int, len: Int) = deliver { sink.write(b, off, len) }
+    override fun flush() = deliver { sink.flush() }
+}
+
+internal class TorrentPieceInputStream(
     private val bridge: PieceAvailabilityBridge,
     startOffset: Long,
     private val endInclusive: Long
@@ -116,7 +150,8 @@ private class TorrentPieceInputStream(
         val pieceLength = bridge.pieceLength.coerceAtLeast(16384L)
         val targetPiece = (globalBytePos / pieceLength).toInt()
 
-        if (targetPiece != lastPrioritizedPiece) {
+        val enteringPiece = targetPiece != lastPrioritizedPiece
+        if (enteringPiece) {
             lastPrioritizedPiece = targetPiece
             if (!bridge.onReadRequest(currentOffset, reader)) return -1
         }
@@ -127,7 +162,8 @@ private class TorrentPieceInputStream(
             // Release the old inode before a cache generation is replaced.
             raf?.close()
             raf = null
-            if (waitedMs % 1500L == 0L) {
+            if (!bridge.readers.current(reader)) return -1
+            if (waitedMs > 0L && waitedMs % 1500L == 0L) {
                 if (!bridge.onReadRequest(currentOffset, reader)) return -1
             }
             try {
@@ -137,11 +173,14 @@ private class TorrentPieceInputStream(
                 return -1
             }
             waitedMs += 60L
-            if (waitedMs > 90_000L) {
+            if (waitedMs > 30_000L) {
                 throw IOException("Таймаут ожидания куска торрента #$targetPiece")
             }
         }
         if (closed) return -1
+
+        // Widen the request window only once the blocking piece is verified.
+        if (enteringPiece && bridge.readers.current(reader)) bridge.onPieceReady(currentOffset, reader)
 
         val pieceEndGlobalExclusive = (targetPiece.toLong() + 1L) * pieceLength
         val bytesLeftInPiece = (pieceEndGlobalExclusive - globalBytePos).coerceAtLeast(1L)

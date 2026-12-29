@@ -76,6 +76,7 @@ import com.dlna.rucinema.ui.components.BentoCard
 import com.dlna.rucinema.ui.components.CinemaBadge
 import com.dlna.rucinema.ui.components.TvActionButton
 import com.dlna.rucinema.ui.theme.CinemaColors
+import androidx.compose.ui.platform.LocalConfiguration
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -117,7 +118,7 @@ fun TopicDetailOverlay(
             .background(CinemaColors.Background)
             .focusProperties {
                 // Keep D-Pad Up/Down/Left/Right trapped inside this modal overlay (never leak to HomeScreen behind it)
-                exit = { FocusRequester.Cancel }
+                onExit = { cancelFocusChange() }
             }
             .focusGroup()
     ) {
@@ -521,7 +522,7 @@ private fun StreamDialogContent(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.88f))
-            .focusProperties { exit = { FocusRequester.Cancel } }
+            .focusProperties { onExit = { cancelFocusChange() } }
             .focusGroup()
             .padding(40.dp),
         contentAlignment = Alignment.Center
@@ -586,8 +587,13 @@ private fun StreamDialogContent(
                         trackColor = Color.White.copy(alpha = 0.12f)
                     )
                     Spacer(Modifier.height(12.dp))
+                    val stats = sessionState.stats
+                    val bufferSize = "%.1f из %.1f МБ".format(
+                        LocalConfiguration.current.locales[0], stats.bufferedBytes / 1048576.0, stats.targetBufferBytes / 1048576.0
+                    )
                     Text(
-                        text = "${sessionState.stats.bufferPercent}%  •  ${"%.1f".format(sessionState.stats.bufferedBytes / 1048576.0)} из ${"%.1f".format(sessionState.stats.targetBufferBytes / 1048576.0)} МБ   •   ⚡ ${sessionState.stats.speedFormatted}   •   Пиры: ${sessionState.stats.peers} (Сиды: ${sessionState.stats.seeds})",
+                        text = "${stats.bufferPercent}%  •  $bufferSize   •   ⚡ ${stats.speedFormatted}   •   " +
+                            "Пиры: ${stats.peers} (Сиды: ${stats.seeds})",
                         color = CinemaColors.IceBlue,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold

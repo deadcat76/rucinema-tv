@@ -1,6 +1,7 @@
 package com.dlna.rucinema.data
 
 import android.content.Context
+import androidx.core.content.edit
 import com.dlna.rucinema.data.model.AppSettings
 import com.dlna.rucinema.data.model.PlayerPreference
 import com.dlna.rucinema.data.model.ProxyType
@@ -53,7 +54,7 @@ class SettingsRepository(context: Context) {
 
     private fun saveUserProfile(profile: RuTrackerUserProfile?) {
         if (profile == null) {
-            prefs.edit().remove("user_profile_json").apply()
+            prefs.edit { remove("user_profile_json") }
         } else {
             val obj = JSONObject().apply {
                 put("username", profile.username)
@@ -69,7 +70,7 @@ class SettingsRepository(context: Context) {
                 put("pmStatus", profile.pmStatus)
                 put("updatedAtEpochMs", profile.updatedAtEpochMs)
             }
-            prefs.edit().putString("user_profile_json", obj.toString()).apply()
+            prefs.edit { putString("user_profile_json", obj.toString()) }
         }
         _userProfile.value = profile
     }
@@ -184,25 +185,25 @@ class SettingsRepository(context: Context) {
     }
 
     private fun saveSettings(s: AppSettings) {
-        prefs.edit()
-            .putString("base_url", s.baseUrl)
-            .putString("proxy_type", s.proxyType.name)
-            .putString("proxy_host", s.proxyHost)
-            .putInt("proxy_port", s.proxyPort)
-            .putString("proxy_user", s.proxyUser)
-            .putString("proxy_password", s.proxyPassword)
-            .putString("rt_username", s.rutrackerUsername)
-            .putString("rt_session_cookie", s.rutrackerSessionCookie)
-            .putString("stream_mode", s.streamEngineMode.name)
-            .putString("torrserver_url", s.torrServerUrl)
-            .putString("torrserver_user", s.torrServerUsername)
-            .putString("torrserver_pass", s.torrServerPassword)
-            .putInt("max_cache_mb", s.maxCacheSizeMb)
-            .putBoolean("delete_cache_on_exit", s.deleteCacheOnExit)
-            .putInt("prebuffer_mb", s.prebufferMb)
-            .putBoolean("prefer_direct_torrent_iface", s.preferDirectTorrentInterface)
-            .putString("player_pref", s.playerPreference.name)
-            .apply()
+        prefs.edit {
+            putString("base_url", s.baseUrl)
+            putString("proxy_type", s.proxyType.name)
+            putString("proxy_host", s.proxyHost)
+            putInt("proxy_port", s.proxyPort)
+            putString("proxy_user", s.proxyUser)
+            putString("proxy_password", s.proxyPassword)
+            putString("rt_username", s.rutrackerUsername)
+            putString("rt_session_cookie", s.rutrackerSessionCookie)
+            putString("stream_mode", s.streamEngineMode.name)
+            putString("torrserver_url", s.torrServerUrl)
+            putString("torrserver_user", s.torrServerUsername)
+            putString("torrserver_pass", s.torrServerPassword)
+            putInt("max_cache_mb", s.maxCacheSizeMb)
+            putBoolean("delete_cache_on_exit", s.deleteCacheOnExit)
+            putInt("prebuffer_mb", s.prebufferMb)
+            putBoolean("prefer_direct_torrent_iface", s.preferDirectTorrentInterface)
+            putString("player_pref", s.playerPreference.name)
+        }
     }
 
     private fun loadFavorites(): List<ReleaseItem> {
@@ -220,7 +221,7 @@ class SettingsRepository(context: Context) {
     private fun saveFavorites(items: List<ReleaseItem>) {
         val arr = JSONArray()
         items.take(100).forEach { arr.put(releaseToJson(it)) }
-        prefs.edit().putString("favorites_json", arr.toString()).apply()
+        prefs.edit { putString("favorites_json", arr.toString()) }
     }
 
     private fun loadHistory(): List<WatchHistoryItem> {
@@ -263,7 +264,7 @@ class SettingsRepository(context: Context) {
                 }
             )
         }
-        prefs.edit().putString("history_json", arr.toString()).apply()
+        prefs.edit { putString("history_json", arr.toString()) }
     }
 
     companion object {

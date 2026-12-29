@@ -1,7 +1,21 @@
 # Проверка сборки
 
+Для проверки обновлений Media3 и Jellyfin запускайте DecoderPlaybackTest на Android TV. Два трёхсекундных файла в androidTest/assets содержат синтетическую таблицу H.264 и тестовый тон. Тест отдаёт приоритет FFmpeg, проверяет имя аудиодекодера, вывод звуковых буферов и видеокадров. В приложении приоритет остаётся у системного декодера. На приставке отдельно проверьте звук через HDMI.
+
+Воспроизвести тестовые файлы можно командой FFmpeg для каждого значения CODEC (ac3 и eac3).
+
+```sh
+ffmpeg -f lavfi -i testsrc=size=320x180:rate=15 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 3 -c:v libx264 -pix_fmt yuv420p -profile:v baseline -crf 26 -c:a "$CODEC" -b:a 96k -ac 2 -af volume=0.1 "test-$CODEC.mkv"
+```
+
+Тест pauseDuringBufferingSurvivesFirstData удерживает ответ локального сервера до команды паузы и проверяет, что воспроизведение начинается только после повторного нажатия OK. Тест playerReconnectsAfterTemporaryHttpError возвращает HTTP 404 до начала переподключения и проверяет восстановление воспроизведения. Для проверки реального потока запиши время запуска, число пиров и запас до и после перехода на 60 секунд вперёд. После выхода проверь позицию в карточке и свободное место.
+
+На 4K проверь длительный просмотр и несколько дальних переходов. Для проверки ротации следи за свободным местом через `adb shell df -h /data` и отметкой `Cache rotation complete` через `adb logcat -s RuCinemaStream:I`. Сверь, что после переподключения продолжают меняться позиция и кадры, а AudioTrack активен. Различай резерв частей и фактическую запись на диск. После перемоток зарезервированный лимит может быть достигнут раньше физического заполнения кэша.
+
+Команды сборки и проверки на эмуляторе
+
 ```powershell
-.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease
+.\gradlew.bat testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleDebug assembleRelease assembleDebugAndroidTest
 .\gradlew.bat connectedDebugAndroidTest # только на отдельном тестовом AVD, после тестов пакет удаляется
 $adb = "$env:ANDROID_HOME/platform-tools/adb.exe"
 & $adb devices -l

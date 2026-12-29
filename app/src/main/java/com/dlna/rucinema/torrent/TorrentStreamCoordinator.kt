@@ -180,7 +180,12 @@ class TorrentStreamCoordinator(
 
     private fun launchTorrServerFile(hash: String, file: TorrentVideoFile) {
         torrServerMonitorJob?.cancel()
-        val streamUrl = torrServerClient.buildStreamUrl(hash, file)
+        val streamUrl = try {
+            torrServerClient.buildStreamUrl(hash, file)
+        } catch (error: IllegalArgumentException) {
+            _state.value = TorrentSessionState.Error(error.message ?: "Проверьте адрес TorrServer")
+            return
+        }
 
         _state.value = TorrentSessionState.Ready(
             title = activeTitle,

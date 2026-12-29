@@ -2,6 +2,7 @@ package com.dlna.rucinema.remote
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.core.graphics.createBitmap
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
@@ -24,7 +25,7 @@ object QrCodeGenerator {
                     pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
                 }
             }
-            Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
+            createBitmap(sizePx, sizePx).apply {
                 setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
             }
         }.getOrNull()

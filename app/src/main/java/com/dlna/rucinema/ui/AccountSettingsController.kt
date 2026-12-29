@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import java.util.Locale
 
 internal data class AccountSettingsUiState(
     val browserOverlayUrl: String? = null,
@@ -239,7 +240,7 @@ internal class AccountSettingsController(
             val mb = freed / (1024.0 * 1024.0)
             refreshCacheSize(scope)
             updateState {
-                it.copy(settingsStatusBanner = String.format("Кэш торрентов очищен (освобождено %.1f МБ)", mb))
+                it.copy(settingsStatusBanner = String.format(Locale.getDefault(), "Кэш торрентов очищен (освобождено %.1f МБ)", mb))
             }
         }
     }
@@ -255,9 +256,9 @@ internal class AccountSettingsController(
     companion object {
         internal fun formatCacheSize(bytes: Long): String {
             return if (bytes >= 1024L * 1024L * 1024L) {
-                String.format("%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0))
+                String.format(Locale.getDefault(), "%.2f ГБ", bytes / (1024.0 * 1024.0 * 1024.0))
             } else {
-                String.format("%.0f МБ", bytes / (1024.0 * 1024.0))
+                String.format(Locale.getDefault(), "%.0f МБ", bytes / (1024.0 * 1024.0))
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.dlna.rucinema.torrent
 
 import com.dlna.rucinema.data.model.TorrentVideoFile
+import java.util.Locale
 
 data class LiveStreamStats(
     val downloadSpeedBytes: Long = 0L,
@@ -18,7 +19,7 @@ data class LiveStreamStats(
         get() {
             val mbps = downloadSpeedBytes / (1024.0 * 1024.0)
             val kbps = downloadSpeedBytes / 1024.0
-            return if (mbps >= 1.0) String.format("%.1f МБ/с", mbps) else String.format("%.0f КБ/с", kbps)
+            return if (mbps >= 1.0) String.format(Locale.getDefault(), "%.1f МБ/с", mbps) else String.format(Locale.getDefault(), "%.0f КБ/с", kbps)
         }
 
     val bufferPercent: Int
